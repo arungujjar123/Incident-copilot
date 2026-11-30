@@ -1,6 +1,16 @@
+# Prometheus downloads ("scrapes") /metrics from each service every 5 seconds.
 global:
   scrape_interval: 5s
   evaluation_interval: 5s
+
+# NEW in step 4: alert rules, and where to send alerts that fire.
+rule_files:
+  - /etc/prometheus/alert_rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
 
 scrape_configs:
   - job_name: gateway

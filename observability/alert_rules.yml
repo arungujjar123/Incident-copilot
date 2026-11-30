@@ -1,0 +1,66 @@
+# Prometheus checks these rules every 5 s.
+# expr  = the condition (a PromQL query that returns something when it is true)
+# for   = it must stay true this long before the alert FIRES (avoids noise from tiny blips)
+#
+# Two kinds of alerts:
+#   SYMPTOM alerts: what users feel (errors, slowness). These page a human.
+#   CAUSE alerts:   internal signals (pool empty, dependency failing). Useful hints for the agent.
+
+groups:
+  - name: shop-symptoms
+    rules:
+      - alert: GatewayHighErrorRate
+        expr: |
+          sum(rate(http_requests_total{job="gateway", status=~"5.."}[1m]))
+            / sum(rate(http_requests_total{job="gateway"}[1m])) > 0.05
+        for: 30s
+        labels:
+          severity: critical
+          kind: symptom
+        annotations:
+          summary: "Customers are getting errors at checkout"
+          description: "{{ $value | humanizePercentage }} of gateway requests are failing (5xx)."
+
+      - alert: GatewayHighLatency
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job="gateway"}[1m]))) > 1
+        for: 30s
+        labels:
+          severity: warning
+          kind: symptom
+        annotations:
+          summary: "Checkout is slow"
+          description: "95% of gateway requests take up to {{ $value | humanizeDuration }}."
+
+  - name: shop-causes
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 15s
+        labels:
+          severity: critical
+          kind: cause
+        annotations:
+          summary: "{{ $labels.job }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }}."
+
+      - alert: DependencyErrors
+        expr: sum by (job, dependency, error_type) (rate(dependency_errors_total[1m])) > 0.2
+        for: 30s
+        labels:
+          severity: warning
+          kind: cause
+        annotations:
+          summary: "{{ $labels.job }} is failing to call {{ $labels.dependency }}"
+          description: "{{ $labels.job }} -> {{ $labels.dependency }}: {{ $value | printf \"%.1f\" }} errors/s ({{ $labels.error_type }})."
+
+      - alert: DBPoolExhausted
+        # The value of an 'A and B' query comes from A, so put the number we want to show first.
+        expr: db_pool_requests_waiting > 0 and db_pool_available_connections == 0
+        for: 15s
+        labels:
+          severity: warning
+          kind: cause
+        annotations:
+          summary: "orders has no free database connections"
+          description: "{{ $value }} requests are waiting for a database connection."

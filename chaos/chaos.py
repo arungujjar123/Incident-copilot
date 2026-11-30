@@ -15,6 +15,7 @@ Usage (run from the project root, with the stack running):
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -29,11 +30,18 @@ ROOT = Path(__file__).resolve().parent.parent          # project root (where doc
 GROUND_TRUTH = ROOT / "chaos" / "ground_truth" / "incidents.jsonl"
 PROMETHEUS = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
 
+# Full path of the docker program. On Windows "docker" may be docker.exe OR a docker.cmd/.bat
+# wrapper, and subprocess only finds .exe files by bare name. shutil.which() finds both.
+DOCKER = shutil.which("docker")
+
 
 # ---------------------------------------------------------------- helpers
 def compose(*args: str, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
     """Run `docker compose <args>` from the project root."""
-    return subprocess.run(["docker", "compose", *args], cwd=ROOT, env=env,
+    if DOCKER is None:
+        sys.exit("Cannot find the 'docker' command from Python. Run 'docker --version' in this "
+                 "terminal; if that fails, restart the terminal or reinstall Docker Desktop.")
+    return subprocess.run([DOCKER, "compose", *args], cwd=ROOT, env=env,
                           check=check, capture_output=True, text=True)
 
 
@@ -62,7 +70,7 @@ def start_table_lock() -> None:
     We name it 'nightly_report_job' so it looks like a real batch job in pg_stat_activity."""
     global _lock_process
     _lock_process = subprocess.Popen(
-        ["docker", "compose", "exec", "-T", "-e", "PGAPPNAME=nightly_report_job", "postgres",
+        [Docker, "compose", "exec", "-T", "-e", "PGAPPNAME=nightly_report_job", "postgres",
          "psql", "-U", "shop", "-d", "shop", "-c",
          "BEGIN; LOCK TABLE orders IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3600);"],
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

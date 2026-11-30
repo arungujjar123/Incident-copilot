@@ -1,0 +1,16 @@
+# Alertmanager receives firing alerts from Prometheus and decides WHO to notify and WHEN.
+# One incident usually fires several alerts at once (an "alert storm").
+# Grouping bundles them into ONE notification = ONE incident for the agent.
+
+route:
+  receiver: incident-agent
+  group_by: []          # empty = all alerts go into one group (one incident at a time)
+  group_wait: 15s       # after the first alert, wait 15 s to collect related alerts
+  group_interval: 1m    # send an update at most once a minute (new alerts / resolved)
+  repeat_interval: 4h   # re-send an unchanged, still-firing incident every 4 h
+
+receivers:
+  - name: incident-agent
+    webhook_configs:
+      - url: http://incident-agent:8080/alerts   # our receiver (later: the AI agent)
+        send_resolved: true                      # also tell us when it is fixed
