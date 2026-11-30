@@ -70,7 +70,7 @@ def start_table_lock() -> None:
     We name it 'nightly_report_job' so it looks like a real batch job in pg_stat_activity."""
     global _lock_process
     _lock_process = subprocess.Popen(
-        [Docker, "compose", "exec", "-T", "-e", "PGAPPNAME=nightly_report_job", "postgres",
+        [DOCKER, "compose", "exec", "-T", "-e", "PGAPPNAME=nightly_report_job", "postgres",
          "psql", "-U", "shop", "-d", "shop", "-c",
          "BEGIN; LOCK TABLE orders IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3600);"],
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
