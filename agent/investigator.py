@@ -1,0 +1,210 @@
+"""
+THE INVESTIGATOR: an LLM in a loop with tools (the "ReAct" pattern: Reason + Act).
+
+    incident alerts ─► LLM thinks ─► calls a tool ─► we run it ─► result goes back to the LLM
+                          ▲                                              │
+                          └──────────────── repeat (max N steps) ◄───────┘
+                          ...until the LLM calls submit_diagnosis(...)
+
+The final answer is STRUCTURED (fixed fields, fixed choices), not free text,
+so a program can check it against the answer key in Step 9.
+"""
+import json
+import logging
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from llm import LLM, AllProvidersFailed
+from tools import TOOL_SCHEMAS, Toolbox
+
+log = logging.getLogger("incident-agent.investigator")
+
+MAX_STEPS = 12          # max LLM calls per investigation (protects free-tier quotas)
+KEEP_FULL_RESULTS = 4   # older tool results get shortened to save tokens
+
+SERVICES = ["gateway", "orders", "payments", "postgres", "redis", "unknown"]
+CATEGORIES = {
+    "service_down": "one of OUR services (gateway/orders/payments) is stopped or crashed",
+    "dependency_down": "postgres or redis is stopped",
+    "dependency_unresponsive": "postgres or redis is running but hangs / does not answer",
+    "lock_contention": "database queries are blocked by locks held by another session",
+    "bad_config": "a service was (re)deployed with a wrong setting",
+    "external_dependency_latency": "an external API used by one of our services became slow",
+    "resource_exhaustion": "a pool/CPU/memory limit is too small for normal traffic",
+    "unknown": "not enough evidence",
+}
+
+SUBMIT_SCHEMA = {"type": "function", "function": {
+    "name": "submit_diagnosis",
+    "description": "Submit your final root-cause diagnosis. Call this exactly once, when you are done.",
+    "parameters": {"type": "object", "properties": {
+        "root_cause_service": {"type": "string", "enum": SERVICES,
+                               "description": "The component that is actually broken (not the one showing symptoms)."},
+        "root_cause_category": {"type": "string", "enum": list(CATEGORIES),
+                                "description": "; ".join(f"{k} = {v}" for k, v in CATEGORIES.items())},
+        "summary": {"type": "string", "description": "2-3 sentences: what broke, how it caused the symptoms."},
+        "evidence": {"type": "array", "items": {"type": "string"},
+                     "description": "Concrete facts you observed (numbers, log lines, check results)."},
+        "ruled_out": {"type": "array", "items": {"type": "string"},
+                      "description": "Other hypotheses you rejected, and why."},
+        "confidence": {"type": "number", "description": "0.0 to 1.0"},
+        "suggested_fix": {"type": "string", "description": "The first action an on-call engineer should take."}},
+        "required": ["root_cause_service", "root_cause_category", "summary", "evidence", "confidence",
+                     "suggested_fix"]}}}
+
+SYSTEM_PROMPT = """You are an expert on-call Site Reliability Engineer investigating a live production incident.
+You can only see the system through your tools. All tools are read-only. All times are UTC.
+
+SYSTEM ARCHITECTURE ("ShopLite" online shop):
+  loadgen (fake customers, 5 req/s) -> gateway -> orders -> payments
+  - gateway: public API. Calls orders with a timeout (normally 3 s). 5xx here = customers see errors.
+  - orders: saves orders in postgres via a connection pool (5 connections, 2 s wait timeout -> "PoolTimeout"),
+    then calls payments (2 s timeout).
+  - payments: calls an external bank API (normally 20-80 ms), uses redis (1 s timeout) to avoid double charges.
+  - postgres and redis are infrastructure. They are not scraped by Prometheus (no `up` metric);
+    check them with check_dependency and their logs.
+  - Every service logs its configuration in a "... service started" log line when it starts.
+
+HOW TO INVESTIGATE:
+1. Start with service_overview.
+2. Form 2-3 hypotheses. Remember failures PROPAGATE UPSTREAM: the service that shows errors is often
+   a victim. Follow the chain to the DEEPEST component that is actually broken.
+3. Gather evidence that DISTINGUISHES your hypotheses. Similar symptoms can have different causes:
+   - PoolTimeout can mean the database is down, OR queries are blocked/slow, OR the pool is too small.
+   - Connection errors to a service can mean that service is down, OR the caller is misconfigured
+     (e.g. a wrong URL after a deploy).
+   - Timeouts can mean the callee is slow, OR the caller's timeout setting is too low.
+   - A service that restarted recently (low uptime) may have been deployed with bad config:
+     read its startup log line (search_logs with contains="started").
+4. Verify the suspected component itself (is it up? does check_dependency say it is healthy?).
+5. Call submit_diagnosis with concrete evidence. Be efficient: you have at most {max_steps} steps.
+"""
+
+
+def _compact(messages: list[dict]) -> None:
+    """Context management: keep only the last few tool results in full; shorten older ones."""
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
+    for m in tool_msgs[:-KEEP_FULL_RESULTS]:
+        if len(m["content"]) > 400:
+            m["content"] = m["content"][:400] + " ...[older result shortened to save tokens]"
+
+
+def _incident_prompt(incident: dict, start: datetime, end: datetime) -> str:
+    lines = [f"INCIDENT {incident['id']}. Investigation window: {start:%H:%M:%S} to {end:%H:%M:%S} UTC.",
+             "Alerts:"]
+    for a in incident["alerts"].values():
+        lines.append(f"- [{a['status'].upper()}] {a['name']} ({a.get('kind')}, {a.get('severity')}) "
+                     f"since {a['starts_at'][11:19]}: {a.get('description')}")
+    lines.append("Find the root cause.")
+    return "\n".join(lines)
+
+
+def investigate(incident: dict, start: datetime, end: datetime) -> dict:
+    """Run one investigation. Returns a record with the diagnosis and the full trace of steps."""
+    toolbox = Toolbox(start, end)
+    tool_functions = {
+        "service_overview": toolbox.service_overview,
+        "query_metrics": toolbox.query_metrics,
+        "search_logs": toolbox.search_logs,
+        "get_traces": toolbox.get_traces,
+        "check_dependency": toolbox.check_dependency,
+    }
+    messages = [{"role": "system", "content": SYSTEM_PROMPT.replace("{max_steps}", str(MAX_STEPS))},
+                {"role": "user", "content": _incident_prompt(incident, start, end)}]
+    record = {"incident_id": incident["id"], "window": [start.isoformat(), end.isoformat()],
+              "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "steps": [], "diagnosis": None, "error": None}
+    t0 = time.time()
+    llm = LLM()
+
+    for step in range(1, MAX_STEPS + 1):
+        last_step = step == MAX_STEPS
+        tools = [SUBMIT_SCHEMA] if last_step else TOOL_SCHEMAS + [SUBMIT_SCHEMA]
+        if last_step:
+            messages.append({"role": "user", "content": "Step limit reached. Call submit_diagnosis NOW "
+                                                        "with your best answer (lower confidence if unsure)."})
+        _compact(messages)
+        try:
+            reply = llm.chat(messages, tools)
+        except AllProvidersFailed as e:
+            record["error"] = f"all LLM providers failed: {e}"
+            log.error(record["error"])
+            break
+        messages.append(reply.message)
+        step_log = {"step": step, "provider": reply.provider, "model": reply.model, "llm_seconds": reply.seconds,
+                    "tokens_in": reply.input_tokens, "tokens_out": reply.output_tokens,
+                    "fallbacks": reply.failures, "thought": (reply.message.get("content") or "")[:500], "tool_calls": []}
+        record["steps"].append(step_log)
+
+        calls = reply.message.get("tool_calls") or []
+        if not calls:  # the model only talked; push it to act
+            messages.append({"role": "user", "content": "Use a tool to gather evidence, or call submit_diagnosis."})
+            continue
+
+        for call in calls:
+            name = call["function"]["name"]
+            try:
+                args = json.loads(call["function"].get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args, result = {}, "ERROR: arguments were not valid JSON. Try again."
+            else:
+                if name == "submit_diagnosis":
+                    record["diagnosis"] = args
+                    result = "Diagnosis received."
+                elif name in tool_functions:
+                    try:
+                        result = tool_functions[name](**args)
+                    except Exception as e:  # noqa: BLE001  a broken tool call must not kill the investigation
+                        result = f"ERROR running {name}: {type(e).__name__}: {e}"
+                else:
+                    result = f"ERROR: unknown tool {name}"
+            log.info("  step %d [%s] %s(%s) -> %d chars", step, reply.provider, name,
+                     json.dumps(args)[:120], len(result))
+            step_log["tool_calls"].append({"tool": name, "args": args, "result": result})
+            messages.append({"role": "tool", "tool_call_id": call.get("id", name), "name": name, "content": result})
+
+        if record["diagnosis"]:
+            break
+
+    record["seconds"] = round(time.time() - t0, 1)
+    record["llm_calls"] = len(record["steps"])
+    record["tokens_total"] = sum(s["tokens_in"] + s["tokens_out"] for s in record["steps"])
+    if not record["diagnosis"] and not record["error"]:
+        record["error"] = "no diagnosis submitted"
+    return record
+
+
+# ---------------------------------------------------------------- helpers used by receiver.py and investigate.py
+def window_for(incident: dict) -> tuple[datetime, datetime]:
+    """Look from 5 min before the first alert until now (or until 3 min after the incident opened, if resolved)."""
+    first = min(datetime.fromisoformat(a["starts_at"].replace("Z", "+00:00")) for a in incident["alerts"].values())
+    opened = datetime.fromisoformat(incident["opened_at"].replace("Z", "+00:00"))
+    end = datetime.now(timezone.utc) if incident["status"] == "open" else opened + timedelta(minutes=3)
+    return first - timedelta(minutes=5), end
+
+
+def save_record(record: dict) -> Path:
+    folder = Path(os.getenv("DATA_DIR", "/data")) / "investigations"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{record['incident_id']}_{datetime.now(timezone.utc):%H%M%S}.json"
+    path.write_text(json.dumps(record, indent=2))
+    return path
+
+
+def format_diagnosis(record: dict) -> str:
+    d = record.get("diagnosis")
+    if not d:
+        return f"NO DIAGNOSIS ({record.get('error')})"
+    providers = sorted({s["provider"] for s in record["steps"]})
+    lines = [f"ROOT CAUSE: {d['root_cause_service']} / {d['root_cause_category']} "
+             f"(confidence {d.get('confidence')})",
+             f"SUMMARY:    {d.get('summary')}",
+             "EVIDENCE:"] + [f"  - {e}" for e in d.get("evidence", [])]
+    if d.get("ruled_out"):
+        lines += ["RULED OUT:"] + [f"  - {r}" for r in d["ruled_out"]]
+    lines += [f"FIX:        {d.get('suggested_fix')}",
+              f"({record['llm_calls']} LLM calls, {record['tokens_total']} tokens, {record['seconds']} s, "
+              f"providers: {', '.join(providers)})"]
+    return "\n".join(lines)

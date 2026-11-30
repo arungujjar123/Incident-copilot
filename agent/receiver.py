@@ -2,21 +2,11 @@
 INCIDENT RECEIVER: the agent's "ears".
 
 Alertmanager calls POST /alerts (a "webhook") whenever an incident starts,
-changes, or is resolved. For now we only turn those calls into incident
-records. In Step 5 the AI agent will start investigating from here, and in
-Step 6 this becomes the entry point of the durable (Temporal) workflow.
-
-Payload sent by Alertmanager (shortened):
-{
-  "status": "firing" | "resolved",
-  "groupKey": "{}:{}",                  <- identifies the alert group
-  "alerts": [
-    {"status": "firing", "labels": {"alertname": "GatewayHighErrorRate", ...},
-     "annotations": {"summary": "...", "description": "..."},
-     "startsAt": "2026-11-29T10:00:00Z", "endsAt": "...", "fingerprint": "a1b2..."}
-  ]
-}
+changes, or is resolved. A NEW incident starts an AI investigation in the
+background (Step 5). In Step 6 this becomes the entry point of the durable
+(Temporal) workflow.
 """
+import asyncio
 import json
 import logging
 import os
@@ -26,11 +16,17 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 
+from investigator import format_diagnosis, investigate, save_record, window_for
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("incident-agent")
 
 DATA_FILE = Path(os.getenv("DATA_DIR", "/data")) / "incidents.json"
 _lock = threading.Lock()  # two webhook calls must not write the file at the same time
+
+AUTO_INVESTIGATE = os.getenv("AUTO_INVESTIGATE", "true") == "true"
+INVESTIGATE_DELAY_S = int(os.getenv("INVESTIGATE_DELAY_S", "20"))
+_running: set[asyncio.Task] = set()  # keep references so running tasks are not garbage-collected
 
 app = FastAPI(title="incident-agent")
 
@@ -79,6 +75,10 @@ async def receive_alerts(request: Request):
                         "opened_at": now(), "resolved_at": None, "alerts": {}}
             incidents[incident_id] = incident
             log.info("NEW INCIDENT %s", incident_id)
+            if AUTO_INVESTIGATE:
+                task = asyncio.create_task(run_investigation(incident_id))
+                _running.add(task)
+                task.add_done_callback(_running.discard)
 
         # Merge alerts by fingerprint (a stable id Alertmanager gives each alert).
         for a in payload["alerts"]:
@@ -108,3 +108,28 @@ async def receive_alerts(request: Request):
 
         save(incidents)
     return {"incident_id": incident["id"], "status": incident["status"]}
+
+
+async def run_investigation(incident_id: str) -> None:
+    """Runs in the background, so the webhook can answer Alertmanager immediately.
+    NOTE: this is NOT durable. If this container restarts mid-investigation, the work is lost.
+    Step 6 fixes exactly that with Temporal."""
+    await asyncio.sleep(INVESTIGATE_DELAY_S)  # let related alerts and evidence arrive first
+    incident = load()[incident_id]
+    start, end = window_for(incident)
+    log.info("INVESTIGATING %s (window %s-%s UTC)", incident_id, f"{start:%H:%M:%S}", f"{end:%H:%M:%S}")
+    try:
+        # investigate() is normal blocking code, so run it in a worker thread.
+        record = await asyncio.to_thread(investigate, incident, start, end)
+    except Exception as e:  # noqa: BLE001
+        log.exception("investigation of %s crashed", incident_id)
+        record = {"incident_id": incident_id, "diagnosis": None, "error": f"{type(e).__name__}: {e}"}
+    path = save_record(record) if "steps" in record else None
+    with _lock:
+        incidents = load()
+        incidents[incident_id]["diagnosis"] = record.get("diagnosis")
+        incidents[incident_id]["investigation_error"] = record.get("error")
+        incidents[incident_id]["investigation_file"] = str(path) if path else None
+        save(incidents)
+    log.info("DIAGNOSIS for %s:\n%s", incident_id,
+             format_diagnosis(record) if "steps" in record else record["error"])
