@@ -18,6 +18,7 @@ import argparse
 import json
 import logging
 import os
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -44,7 +45,9 @@ POSTMORTEM_SCHEMA = {"type": "function", "function": {
 
 SYSTEM = """You write BLAMELESS incident postmortems for an SRE team (focus on systems and processes, never on
 blaming people). You get the FACTS of one incident as JSON. Use ONLY these facts: do not invent times,
-numbers, people or events. If something is unknown, say so. Call submit_postmortem exactly once."""
+numbers, people or events. If something is unknown, say so. In particular, do NOT claim who fixed the
+incident or how (for example "the team redeployed") unless the facts say so: use the "how_recovered" fact.
+Call submit_postmortem exactly once."""
 
 
 def _t(iso: str | None) -> datetime | None:
@@ -73,6 +76,14 @@ def build_facts(incident: dict, result: dict) -> dict:
             events.append((tl[key], text))
     if incident.get("resolved_at"):
         events.append((incident["resolved_at"], "Alertmanager: all alerts resolved"))
+    rem, rec = result.get("remediation") or {}, result.get("recovery") or {}
+    if rem.get("outcome"):
+        how = f"the agent's fix, approved by {rem.get('decided_by')}: {rem['outcome']}"
+    elif rec.get("recovered"):
+        how = ("recovered WITHOUT any action by the agent: the fix happened outside the agent "
+               "(unknown: e.g. a manual rollback, or the cause went away). Not recorded here.")
+    else:
+        how = "not recovered within the monitoring window"
     events.sort(key=lambda e: _t(e[0]))  # mixed "Z" / "+00:00" formats: sort by real time
     return {
         "incident_id": incident["id"],
@@ -87,11 +98,12 @@ def build_facts(incident: dict, result: dict) -> dict:
         "diagnosis": inv.get("diagnosis"),
         "investigation": {"llm_calls": inv.get("llm_calls"), "tokens": inv.get("tokens_total"),
                           "providers": sorted({s["provider"] for s in inv.get("steps", [])}),
-                          "tools_used": [c["tool"] for s in inv.get("steps", []) for c in s["tool_calls"]
-                                         if c["tool"] != "submit_diagnosis"],
+                          "tools_used": dict(Counter(c["tool"] for s in inv.get("steps", [])
+                                                     for c in s["tool_calls"] if c["tool"] != "submit_diagnosis")),
                           "error": inv.get("error")},
         "remediation": result.get("remediation"),
         "recovery": result.get("recovery"),
+        "how_recovered": how,
     }
 
 
@@ -134,17 +146,21 @@ def render(facts: dict, story: dict | None) -> str:
               f"- Alert to diagnosis: {dur['alert_to_diagnosis']} min; alert to recovery: {dur['alert_to_recovery']} min.",
               f"- AI investigation: {inv['llm_calls']} LLM calls, {inv['tokens']} tokens, providers: "
               f"{', '.join(inv['providers']) or '-'}.",
-              f"- Tools used: {', '.join(inv['tools_used']) or '-'}."]
+              "- Tools used: " + (", ".join(f"{t} x{n}" for t, n in inv["tools_used"].items()) or "-") + "."]
     one_line = lambda text: " ".join(str(text).split())  # keep each bullet on one line
     lines += [f"- Evidence: {one_line(e)}" for e in d.get("evidence", [])]
     lines += [f"- Ruled out: {r}" for r in d.get("ruled_out", [])]
     lines += [f"- Knowledge used: {r}" for r in d.get("references", [])]
     rem, rec = facts.get("remediation") or {}, facts.get("recovery") or {}
-    lines += ["", "## Resolution",
-              f"- Proposed fix: {rem.get('proposed', 'none (no safe automated fix for this category)')}",
-              f"- Human decision: {rem.get('decision', '-')} (by {rem.get('decided_by', '-')}, "
-              f"waited {dur['waiting_for_human_approval']} min)",
-              f"- Outcome: {rem.get('outcome', '-')}",
+    lines += ["", "## Resolution"]
+    if rem:
+        lines += [f"- Proposed fix: {rem.get('proposed')}",
+                  f"- Human decision: {rem.get('decision')} (by {rem.get('decided_by')}, "
+                  f"waited {dur['waiting_for_human_approval']} min)",
+                  f"- Outcome: {rem.get('outcome') or 'not executed'}"]
+    else:
+        lines += ["- Agent action: none (there is no safe automated fix for this category)."]
+    lines += [f"- How it recovered: {facts['how_recovered']}",
               f"- Recovered: {rec.get('recovered')} after {rec.get('checks')} health checks.",
               f"- Suggested next step from the AI: {d.get('suggested_fix', '-')}",
               "", "## What went well"] + [f"- {x}" for x in s.get("what_went_well", ["-"])]
