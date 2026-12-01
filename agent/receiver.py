@@ -10,6 +10,8 @@ it starts a durable Temporal workflow (see workflows.py) and forwards events to 
     GET  /incidents/{id}/status      <- what the workflow is doing right now
     POST /incidents/{id}/approve     <- human approves the proposed fix
     POST /incidents/{id}/reject      <- human rejects it
+    GET  /incidents/{id}/postmortem          <- read the postmortem draft (Step 8)
+    POST /incidents/{id}/postmortem/publish  <- human reviewed it: add it to the knowledge base
 """
 import json
 import logging
@@ -20,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 from temporalio.client import Client
 from temporalio.common import WorkflowIDReusePolicy
 
@@ -28,6 +31,7 @@ log = logging.getLogger("incident-agent")
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DATA_FILE = DATA_DIR / "incidents.json"
+KNOWLEDGE_DIR = Path(os.getenv("KNOWLEDGE_DIR", "/knowledge"))
 TEMPORAL_ADDRESS = os.getenv("TEMPORAL_ADDRESS", "temporal:7233")
 AUTO_INVESTIGATE = os.getenv("AUTO_INVESTIGATE", "true") == "true"
 STALE_AFTER = timedelta(minutes=30)  # an "open" incident with no news for 30 min is closed as stale
@@ -91,7 +95,33 @@ async def list_incidents():
             inc["diagnosis"] = (result.get("investigation") or {}).get("diagnosis")
             inc["remediation"] = result.get("remediation")
             inc["recovery"] = result.get("recovery")
+            inc["postmortem"] = result.get("postmortem")
     return incidents
+
+
+@app.get("/incidents/{incident_id}/postmortem", response_class=PlainTextResponse)
+async def read_postmortem(incident_id: str):
+    path = DATA_DIR / "postmortems" / f"{incident_id}.md"
+    if not path.exists():
+        raise HTTPException(404, "no postmortem draft yet (it is written after the incident recovers)")
+    return path.read_text(encoding="utf-8")
+
+
+@app.post("/incidents/{incident_id}/postmortem/publish")
+async def publish_postmortem(incident_id: str, by: str = "on-call"):
+    """Only REVIEWED postmortems enter the knowledge base. If the agent learned from its own
+    unchecked drafts, one wrong diagnosis could mislead every future investigation."""
+    draft = DATA_DIR / "postmortems" / f"{incident_id}.md"
+    if not draft.exists():
+        raise HTTPException(404, "no postmortem draft for this incident")
+    text = draft.read_text(encoding="utf-8")
+    lines = [f"> Status: PUBLISHED, reviewed by {by}." if line.startswith("> Status: DRAFT") else line
+             for line in text.splitlines()]
+    target = KNOWLEDGE_DIR / "postmortems" / f"{incident_id.removeprefix('inc-')[:8]}-{incident_id}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    log.info("%s: postmortem published to the knowledge base by %s (%s)", incident_id, by, target.name)
+    return {"published": f"knowledge/postmortems/{target.name}"}
 
 
 @app.get("/incidents/{incident_id}/status")

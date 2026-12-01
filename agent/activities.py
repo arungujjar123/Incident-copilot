@@ -21,6 +21,7 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from investigator import run_tool, save_record
+from postmortem import generate, save_draft
 from llm import LLM, AllProvidersFailed
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -103,4 +104,15 @@ def terminate_blocking_sessions() -> str:
     return "Terminated: " + ", ".join(f"pid {pid} ({app or 'no app name'})" for pid, app, _ in rows)
 
 
-ALL_ACTIVITIES = [load_incident, llm_step, tool_step, save_result, check_health, terminate_blocking_sessions]
+@activity.defn
+def write_postmortem(incident_id: str, result: dict) -> dict:
+    """Step 8: write the postmortem draft (facts by code, prose by the LLM)."""
+    incident = load_incident(incident_id)  # fresh copy: includes when Alertmanager resolved it
+    markdown, by_llm = generate(incident, result)
+    path = save_draft(incident_id, markdown)
+    activity.logger.info("postmortem draft written: %s (narrative by LLM: %s)", path, by_llm)
+    return {"path": str(path), "narrative_by_llm": by_llm}
+
+
+ALL_ACTIVITIES = [load_incident, llm_step, tool_step, save_result, check_health, terminate_blocking_sessions,
+                  write_postmortem]

@@ -139,6 +139,7 @@ services:
     depends_on: [temporal]
     volumes:
       - ./agent/data:/data        # incidents.json survives restarts
+      - ./knowledge:/knowledge    # Step 8: publishing a reviewed postmortem writes into knowledge/postmortems/
     ports: ["8080:8080"]
     restart: unless-stopped
 

@@ -8,7 +8,8 @@ code continues exactly where it stopped. Finished LLM calls are not repeated.
 
     wait 20 s ─► investigate (each LLM call + tool call = one activity) ─► save diagnosis
         ─► if a safe fix exists: WAIT for human approval (signal, up to 1 h)
-        ─► watch until the shop is healthy again (durable timers) ─► done
+        ─► watch until the shop is healthy again (durable timers)
+        ─► write the postmortem draft (Step 8) ─► done
 
 RULE: workflow code must be DETERMINISTIC (same history -> same decisions). So:
 no datetime.now() (use workflow.now()), no time.sleep (use workflow.sleep),
@@ -19,11 +20,12 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ActivityError
 
 with workflow.unsafe.imports_passed_through():
     # Normal modules, imported once and shared; the workflow only uses their pure functions.
     from activities import (check_health, llm_step, load_incident, save_result,
-                            terminate_blocking_sessions, tool_step)
+                            terminate_blocking_sessions, tool_step, write_postmortem)
     from investigator import run_investigation_loop, window_for
 
 INVESTIGATE_DELAY = timedelta(seconds=20)
@@ -49,12 +51,17 @@ class IncidentWorkflow:
         self.decision: str | None = None     # set by the "approve"/"reject" signal
         self.decided_by: str | None = None
         self.alerts_resolved = False          # set by the "alerts_resolved" signal
+        self.timeline: dict[str, str] = {}    # when each stage happened (for the postmortem, Step 8)
+
+    def _mark(self, event: str) -> None:
+        self.timeline[event] = workflow.now().isoformat()  # workflow.now() is replay-safe
 
     # ---------------------------------------------------------------- signals & queries
     @workflow.signal
     def approve(self, decision: str, by: str = "on-call") -> None:
         """A human answers the approval question ("approve" or "reject")."""
         self.decision, self.decided_by = decision, by
+        self._mark("decided")
 
     @workflow.signal
     def alerts_resolved(self) -> None:
@@ -79,6 +86,7 @@ class IncidentWorkflow:
 
         # 1) INVESTIGATE. Same ReAct loop as Step 5, but every call is a durable activity.
         self.stage = "investigating"
+        self._mark("investigation_started")
 
         async def call_llm(messages, tools):
             self.step += 1
@@ -92,7 +100,9 @@ class IncidentWorkflow:
 
         record = await run_investigation_loop(incident, start, end, call_llm, call_tool)
         record["seconds"] = round((workflow.now() - started).total_seconds(), 1)
-        result = {"incident_id": incident_id, "investigation": record, "remediation": None, "recovery": None}
+        self._mark("diagnosed")
+        result = {"incident_id": incident_id, "investigation": record, "remediation": None, "recovery": None,
+                  "timeline": self.timeline, "postmortem": None}
         await self._save(incident_id, result)
         workflow.logger.info("diagnosis for %s: %s", incident_id, record.get("diagnosis"))
 
@@ -101,6 +111,7 @@ class IncidentWorkflow:
         if category in REMEDIATIONS:
             description = REMEDIATIONS[category]
             self.stage = "waiting_for_approval"
+            self._mark("approval_requested")
             result["remediation"] = {"proposed": description, "decision": None, "outcome": None}
             await self._save(incident_id, result)
             workflow.logger.info("APPROVAL NEEDED for %s: %s", incident_id, description)
@@ -115,6 +126,7 @@ class IncidentWorkflow:
                 result["remediation"]["outcome"] = await workflow.execute_activity(
                     terminate_blocking_sessions, start_to_close_timeout=timedelta(seconds=30),
                     retry_policy=RetryPolicy(maximum_attempts=3))
+                self._mark("remediated")
             await self._save(incident_id, result)
 
         # 3) WATCH UNTIL RECOVERED (two healthy checks in a row).
@@ -129,8 +141,20 @@ class IncidentWorkflow:
                 break
             await workflow.sleep(RECOVERY_CHECK_EVERY)
         recovered = healthy_in_a_row >= 1
+        if recovered:
+            self._mark("recovered")
         result["recovery"] = {"recovered": recovered, "checks": len(checks),
                               "minutes_from_alert_to_recovered": round((workflow.now() - started).total_seconds() / 60, 1)}
+        await self._save(incident_id, result)
+
+        # 4) WRITE THE POSTMORTEM DRAFT (Step 8). Nice to have: a failure here must not fail the incident.
+        self.stage = "writing_postmortem"
+        try:
+            result["postmortem"] = await workflow.execute_activity(
+                write_postmortem, args=[incident_id, result], retry_policy=LLM_RETRY,
+                start_to_close_timeout=timedelta(minutes=4))
+        except ActivityError as e:
+            workflow.logger.warning("postmortem failed for %s: %s", incident_id, e)
         self.stage = "done" if recovered else "gave_up_waiting_for_recovery"
         await self._save(incident_id, result)
         return result
