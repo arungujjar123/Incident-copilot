@@ -52,7 +52,9 @@ SUBMIT_SCHEMA = {"type": "function", "function": {
         "ruled_out": {"type": "array", "items": {"type": "string"},
                       "description": "Other hypotheses you rejected, and why."},
         "confidence": {"type": "number", "description": "0.0 to 1.0"},
-        "suggested_fix": {"type": "string", "description": "The first action an on-call engineer should take."}},
+        "suggested_fix": {"type": "string", "description": "The first action an on-call engineer should take."},
+        "references": {"type": "array", "items": {"type": "string"},
+                       "description": "ids of the runbooks/postmortems you used (from search_knowledge), if any."}},
         "required": ["root_cause_service", "root_cause_category", "summary", "evidence", "confidence",
                      "suggested_fix"]}}}
 
@@ -70,7 +72,9 @@ SYSTEM ARCHITECTURE ("ShopLite" online shop):
   - Every service logs its configuration in a "... service started" log line when it starts.
 
 HOW TO INVESTIGATE:
-1. Start with service_overview.
+1. Start with service_overview. Then call search_knowledge ONCE with the main symptoms: our runbooks
+   list the likely causes, the checks that tell them apart, and the CORRECT configuration values;
+   past postmortems show what happened before. They are hints, not proof: verify with tools.
 2. Form 2-3 hypotheses. Remember failures PROPAGATE UPSTREAM: the service that shows errors is often
    a victim. Follow the chain to the DEEPEST component that is actually broken.
 3. Gather evidence that DISTINGUISHES your hypotheses. Similar symptoms can have different causes:
@@ -177,7 +181,7 @@ def run_tool(name: str, args: dict, start: datetime, end: datetime) -> str:
     toolbox = Toolbox(start, end)
     functions = {"service_overview": toolbox.service_overview, "query_metrics": toolbox.query_metrics,
                  "search_logs": toolbox.search_logs, "get_traces": toolbox.get_traces,
-                 "check_dependency": toolbox.check_dependency}
+                 "check_dependency": toolbox.check_dependency, "search_knowledge": toolbox.search_knowledge}
     if name not in functions:
         return f"ERROR: unknown tool {name}"
     try:
@@ -235,6 +239,8 @@ def format_diagnosis(record: dict) -> str:
              "EVIDENCE:"] + [f"  - {e}" for e in d.get("evidence", [])]
     if d.get("ruled_out"):
         lines += ["RULED OUT:"] + [f"  - {r}" for r in d["ruled_out"]]
+    if d.get("references"):
+        lines += ["REFERENCES:"] + [f"  - {r}" for r in d["references"]]
     lines += [f"FIX:        {d.get('suggested_fix')}",
               f"({record['llm_calls']} LLM calls, {record['tokens_total']} tokens, {record['seconds']} s, "
               f"providers: {', '.join(providers)})"]

@@ -237,6 +237,12 @@ class Toolbox:
 
         return "Unknown dependency. Use 'postgres' or 'redis'."
 
+    # ------------------------------------------------------------ tool 6 (Step 7: RAG)
+    def search_knowledge(self, query: str, limit: int = 3) -> str:
+        """Search our runbooks and past postmortems (hybrid keyword + meaning search)."""
+        from knowledge import search_text  # imported here so the tools work even without a knowledge base
+        return _clip(search_text(query, limit))
+
 
 # ---------------------------------------------------------------- tool schemas for the LLM
 # The LLM reads these descriptions to decide which tool to call, so they matter a lot.
@@ -281,4 +287,14 @@ TOOL_SCHEMAS = [
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string", "enum": ["postgres", "redis"]}},
             "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "search_knowledge",
+        "description": "Search our team's runbooks (how to diagnose and fix known problems, plus the CORRECT "
+                       "configuration values) and past incident postmortems. Use the main symptoms as the query, "
+                       "e.g. 'orders PoolTimeout postgres reachable' or 'payments redis TimeoutError'. "
+                       "Results are hints: always VERIFY them with the other tools.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "description": "Number of results (default 3, max 5)."}},
+            "required": ["query"]}}},
 ]

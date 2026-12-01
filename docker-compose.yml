@@ -15,6 +15,10 @@ x-agent-env: &agent-env
   OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
   OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
   OLLAMA_MODEL: ${OLLAMA_MODEL:-}
+  # Step 7 (RAG): where the runbooks live, and which model turns text into vectors
+  KNOWLEDGE_DIR: /knowledge
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
 
 services:
   # ---------------- The shop ----------------
@@ -155,6 +159,7 @@ services:
     depends_on: [temporal, prometheus, loki, jaeger, postgres]
     volumes:
       - ./agent/data:/data
+      - ./knowledge:/knowledge:ro   # runbooks + postmortems (edit them without rebuilding)
     restart: unless-stopped
 
 volumes:
