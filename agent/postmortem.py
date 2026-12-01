@@ -19,6 +19,8 @@ import json
 import logging
 import os
 import re
+import urllib.parse
+import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -27,6 +29,7 @@ from llm import LLM, AllProvidersFailed
 
 log = logging.getLogger("incident-agent.postmortem")
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
 
 POSTMORTEM_SCHEMA = {"type": "function", "function": {
     "name": "submit_postmortem",
@@ -51,13 +54,15 @@ numbers, people or events. If something is unknown, say so. Rules:
   section. If it says the fix happened outside the agent, do NOT write "recovered automatically",
   "self-healed" or "without manual intervention": the cause of recovery is unknown, say that.
 - IMPACT: use "durations_minutes.impact" and "impact_started_utc" for how long users were affected
-  (impact can start before the first alert; "detection_lag" is that gap).
+  (impact can start before the first alert; "detection_lag" is that gap), and "peak_impact" for how bad
+  it was. Alert descriptions are only snapshots at the moment each alert fired.
 - ACTION ITEMS: the alerts in "alerts" ALREADY EXIST and fired. Never propose creating them again;
   you may propose tuning them (e.g. faster detection) if the detection lag justifies it.
 Call submit_postmortem exactly once."""
 
 # One group line of a search_logs result: "- [orders] x120 15:11:56..15:12:49 ERROR payments service timed out"
-LOG_GROUP = re.compile(r"^- \[(?P<svc>[\w-]+)\] x(?P<n>\d+) (?P<first>\d\d:\d\d:\d\d)\.\.\S+ (?P<level>[A-Z]+) (?P<msg>.*)$")
+LOG_GROUP = re.compile(r"^- \[(?P<svc>[\w-]+)\] x(?P<n>\d+) (?P<first>\d\d:\d\d:\d\d)\.\.(?P<last>\d\d:\d\d:\d\d) "
+                       r"(?P<level>[A-Z]+) (?P<msg>.*)$")
 LOOKBACK = timedelta(minutes=15)  # log events further before the first alert belong to something else
 
 
@@ -84,16 +89,22 @@ def log_events(inv: dict, anchor: datetime | None) -> list[tuple[str, str, bool]
                 if not m:
                     continue
                 svc, msg, level = m["svc"], m["msg"].strip(), m["level"]
-                h, mi, s = map(int, m["first"].split(":"))
-                when = anchor.replace(hour=h, minute=mi, second=s, microsecond=0)
-                if when > anchor + timedelta(hours=1):  # log from before midnight
-                    when -= timedelta(days=1)
+
+                def at(hms: str) -> datetime:
+                    h, mi, s = map(int, hms.split(":"))
+                    t = anchor.replace(hour=h, minute=mi, second=s, microsecond=0)
+                    return t - timedelta(days=1) if t > anchor + timedelta(hours=1) else t  # before midnight
+
+                first, last = at(m["first"]), at(m["last"])
+                # A "started" group can hold several restarts (normal startup AND the bad deploy).
+                # The one that matters is the LAST start before the first alert: the triggering deploy.
+                when = last if ("started" in msg.lower() and last <= anchor) else first
                 if not (anchor - LOOKBACK <= when <= anchor + timedelta(hours=1)):
                     continue
                 if level in ("ERROR", "CRITICAL"):
                     key, text, is_err = (svc, msg), f"First ERROR log in {svc}: \"{msg}\" (x{m['n']} in the search)", True
                 elif "started" in msg.lower():
-                    key, text, is_err = (svc, "started"), f"Log: {svc} service (re)started", False
+                    key, text, is_err = (svc, "started"), f"Log: {svc} service (re)started (latest start before the alerts)", False
                 else:
                     continue
                 if key not in found or when < found[key][0]:
@@ -110,7 +121,8 @@ def build_facts(incident: dict, result: dict) -> dict:
     logs = log_events(inv, first_alert)
     first_error = min((_t(t) for t, _, err in logs if err), default=None)
     impact_start = min(x for x in (first_alert, first_error) if x) if (first_alert or first_error) else None
-    events = [(a["starts_at"], f"Alert {a['name']} started: {a.get('description')}") for a in alerts]
+    first_desc = lambda a: a.get("first_description") or a.get("description")  # value when it FIRED
+    events = [(a["starts_at"], f"Alert {a['name']} started: {first_desc(a)}") for a in alerts]
     events += [(t, e) for t, e, _ in logs]
     events += [(incident["opened_at"], "Incident opened; durable investigation workflow started")]
     for key, text in [("investigation_started", "AI investigation started"),
@@ -135,7 +147,7 @@ def build_facts(incident: dict, result: dict) -> dict:
     return {
         "incident_id": incident["id"],
         "alerts": [{"name": a["name"], "severity": a.get("severity"), "kind": a.get("kind"),
-                    "started": a["starts_at"], "description": a.get("description")} for a in alerts],
+                    "started": a["starts_at"], "description_when_fired": first_desc(a)} for a in alerts],
         "timeline": [{"time_utc": t, "event": e} for t, e in events],
         "impact_started_utc": impact_start.isoformat() if impact_start else None,
         "durations_minutes": {
@@ -174,6 +186,44 @@ def write_narrative(facts: dict) -> dict | None:
     return None
 
 
+def peak_impact(start: datetime | None, end: datetime | None) -> dict | None:
+    """MEASURED impact from Prometheus over the impact window (facts by code, not by the LLM)."""
+    if not start or not end or end <= start:
+        return None
+    secs = max(60, int((end - start).total_seconds()))
+
+    def value(query: str) -> float | None:
+        url = f"{PROMETHEUS_URL}/api/v1/query?" + urllib.parse.urlencode({"query": query, "time": end.timestamp()})
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            result = json.load(resp)["data"]["result"]
+        v = float(result[0]["value"][1]) if result else None
+        return v if v is None or v == v else None  # drop NaN
+
+    gw = 'job="gateway"'
+    try:
+        err = value(f'max_over_time((sum(rate(http_requests_total{{{gw},status=~"5.."}}[1m])) '
+                    f'/ sum(rate(http_requests_total{{{gw}}}[1m])))[{secs}s:15s])')
+        p95 = value(f'max_over_time(histogram_quantile(0.95, sum by (le) '
+                    f'(rate(http_request_duration_seconds_bucket{{{gw}}}[1m])))[{secs}s:15s])')
+        failed = value(f'sum(increase(http_requests_total{{{gw},status=~"5.."}}[{secs}s]))')
+        total = value(f'sum(increase(http_requests_total{{{gw}}}[{secs}s]))')
+    except Exception as e:  # noqa: BLE001  Prometheus down: the postmortem still gets written
+        log.warning("could not measure peak impact (%s)", e)
+        return None
+    return {"peak_gateway_error_rate_pct": round(100 * err, 1) if err is not None else None,
+            "peak_gateway_p95_latency_s": round(p95, 2) if p95 is not None else None,
+            "failed_requests": round(failed) if failed is not None else None,
+            "total_requests": round(total) if total is not None else None}
+
+
+def _peak_line(p: dict | None) -> str:
+    if not p:
+        return "- Peak impact: not measured (Prometheus unavailable)."
+    return (f"- Peak impact (measured): up to {p['peak_gateway_error_rate_pct']}% of gateway requests failing, "
+            f"p95 latency up to {p['peak_gateway_p95_latency_s']} s; {p['failed_requests']} of "
+            f"{p['total_requests']} requests failed during the impact window.")
+
+
 def render(facts: dict, story: dict | None) -> str:
     """Markdown with '## ' sections, so the RAG chunker (Step 7) can split it after publishing."""
     d = facts.get("diagnosis") or {}
@@ -193,6 +243,7 @@ def render(facts: dict, story: dict | None) -> str:
     lines += [f"| {e['time_utc'][11:19]} | {e['event']} |" for e in facts["timeline"]]
     inv = facts["investigation"]
     lines += ["", "## Detection and diagnosis",
+              _peak_line(facts.get("peak_impact")),
               f"- User impact: {dur['impact']} min (from the first error or alert to recovery); "
               f"detection lag (first error log to first alert): {dur['detection_lag']} min.",
               f"- Alert to diagnosis: {dur['alert_to_diagnosis']} min; alert to recovery: {dur['alert_to_recovery']} min.",
@@ -225,6 +276,8 @@ def render(facts: dict, story: dict | None) -> str:
 def generate(incident: dict, result: dict) -> tuple[str, bool]:
     """Returns (markdown, narrative_written_by_llm)."""
     facts = build_facts(incident, result)
+    impact_end = _t((result.get("timeline") or {}).get("recovered")) or _t(incident.get("resolved_at"))
+    facts["peak_impact"] = peak_impact(_t(facts["impact_started_utc"]), impact_end)
     try:
         story = write_narrative(facts)
     except AllProvidersFailed as e:

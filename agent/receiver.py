@@ -189,7 +189,9 @@ async def receive_alerts(request: Request):
                 "kind": a["labels"].get("kind"),
                 "labels": a["labels"],
                 "summary": a["annotations"].get("summary"),
-                "description": a["annotations"].get("description"),
+                "description": a["annotations"].get("description"),   # latest value (changes over time)
+                # The value when the alert FIRST fired. Later updates show smaller numbers while it recovers.
+                "first_description": (known or {}).get("first_description") or a["annotations"].get("description"),
                 "starts_at": a["startsAt"],
             }
             if known is None or known["status"] != a["status"]:
