@@ -74,7 +74,7 @@ def _load_providers() -> list[Provider]:
             log.warning("provider %s has no API key or model configured, skipping", name)
             continue
         # max_retries=0: WE decide about retries/fallback, not the SDK.
-        providers.append(Provider(name, OpenAI(base_url=base_url, api_key=key, timeout=60, max_retries=0), model))
+        providers.append(Provider(name, OpenAI(base_url=base_url, api_key=key, timeout=45, max_retries=0), model))
     return providers
 
 

@@ -9,14 +9,16 @@ THE INVESTIGATOR: an LLM in a loop with tools (the "ReAct" pattern: Reason + Act
 The final answer is STRUCTURED (fixed fields, fixed choices), not free text,
 so a program can check it against the answer key in Step 9.
 """
+import asyncio
 import json
 import logging
 import os
 import time
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from llm import LLM, AllProvidersFailed
+from llm import LLM
 from tools import TOOL_SCHEMAS, Toolbox
 
 log = logging.getLogger("incident-agent.investigator")
@@ -101,23 +103,20 @@ def _incident_prompt(incident: dict, start: datetime, end: datetime) -> str:
     return "\n".join(lines)
 
 
-def investigate(incident: dict, start: datetime, end: datetime) -> dict:
-    """Run one investigation. Returns a record with the diagnosis and the full trace of steps."""
-    toolbox = Toolbox(start, end)
-    tool_functions = {
-        "service_overview": toolbox.service_overview,
-        "query_metrics": toolbox.query_metrics,
-        "search_logs": toolbox.search_logs,
-        "get_traces": toolbox.get_traces,
-        "check_dependency": toolbox.check_dependency,
-    }
+async def run_investigation_loop(incident: dict, start: datetime, end: datetime,
+                                 call_llm, call_tool, on_step=None) -> dict:
+    """The ReAct loop, written ONCE and used in two ways:
+      - investigate() below calls the LLM and tools directly (quick manual runs).
+      - the Temporal workflow (Step 6) passes functions that run each LLM call and each tool
+        call as a durable ACTIVITY, so a crash resumes from the last finished step.
+    This function must stay deterministic: no clocks, no random, no I/O of its own.
+
+    call_llm(messages, tools) -> dict (LLMReply fields)    call_tool(name, args) -> str
+    """
     messages = [{"role": "system", "content": SYSTEM_PROMPT.replace("{max_steps}", str(MAX_STEPS))},
                 {"role": "user", "content": _incident_prompt(incident, start, end)}]
     record = {"incident_id": incident["id"], "window": [start.isoformat(), end.isoformat()],
-              "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "steps": [], "diagnosis": None, "error": None}
-    t0 = time.time()
-    llm = LLM()
 
     for step in range(1, MAX_STEPS + 1):
         last_step = step == MAX_STEPS
@@ -127,18 +126,18 @@ def investigate(incident: dict, start: datetime, end: datetime) -> dict:
                                                         "with your best answer (lower confidence if unsure)."})
         _compact(messages)
         try:
-            reply = llm.chat(messages, tools)
-        except AllProvidersFailed as e:
+            reply = await call_llm(messages, tools)
+        except Exception as e:  # noqa: BLE001  (AllProvidersFailed, or a failed Temporal activity)
             record["error"] = f"all LLM providers failed: {e}"
-            log.error(record["error"])
             break
-        messages.append(reply.message)
-        step_log = {"step": step, "provider": reply.provider, "model": reply.model, "llm_seconds": reply.seconds,
-                    "tokens_in": reply.input_tokens, "tokens_out": reply.output_tokens,
-                    "fallbacks": reply.failures, "thought": (reply.message.get("content") or "")[:500], "tool_calls": []}
+        messages.append(reply["message"])
+        step_log = {"step": step, "provider": reply["provider"], "model": reply["model"],
+                    "llm_seconds": reply["seconds"], "tokens_in": reply["input_tokens"],
+                    "tokens_out": reply["output_tokens"], "fallbacks": reply["failures"],
+                    "thought": (reply["message"].get("content") or "")[:500], "tool_calls": []}
         record["steps"].append(step_log)
 
-        calls = reply.message.get("tool_calls") or []
+        calls = reply["message"].get("tool_calls") or []
         if not calls:  # the model only talked; push it to act
             messages.append({"role": "user", "content": "Use a tool to gather evidence, or call submit_diagnosis."})
             continue
@@ -153,22 +152,16 @@ def investigate(incident: dict, start: datetime, end: datetime) -> dict:
                 if name == "submit_diagnosis":
                     record["diagnosis"] = args
                     result = "Diagnosis received."
-                elif name in tool_functions:
-                    try:
-                        result = tool_functions[name](**args)
-                    except Exception as e:  # noqa: BLE001  a broken tool call must not kill the investigation
-                        result = f"ERROR running {name}: {type(e).__name__}: {e}"
                 else:
-                    result = f"ERROR: unknown tool {name}"
-            log.info("  step %d [%s] %s(%s) -> %d chars", step, reply.provider, name,
-                     json.dumps(args)[:120], len(result))
+                    result = await call_tool(name, args)
             step_log["tool_calls"].append({"tool": name, "args": args, "result": result})
             messages.append({"role": "tool", "tool_call_id": call.get("id", name), "name": name, "content": result})
+            if on_step:
+                on_step(step, reply["provider"], name, args, result)
 
         if record["diagnosis"]:
             break
 
-    record["seconds"] = round(time.time() - t0, 1)
     record["llm_calls"] = len(record["steps"])
     record["tokens_total"] = sum(s["tokens_in"] + s["tokens_out"] for s in record["steps"])
     if not record["diagnosis"] and not record["error"]:
@@ -176,12 +169,47 @@ def investigate(incident: dict, start: datetime, end: datetime) -> dict:
     return record
 
 
+def run_tool(name: str, args: dict, start: datetime, end: datetime) -> str:
+    """Run one tool by name. Errors become text, so a bad tool call never kills the investigation."""
+    toolbox = Toolbox(start, end)
+    functions = {"service_overview": toolbox.service_overview, "query_metrics": toolbox.query_metrics,
+                 "search_logs": toolbox.search_logs, "get_traces": toolbox.get_traces,
+                 "check_dependency": toolbox.check_dependency}
+    if name not in functions:
+        return f"ERROR: unknown tool {name}"
+    try:
+        return functions[name](**args)
+    except Exception as e:  # noqa: BLE001
+        return f"ERROR running {name}: {type(e).__name__}: {e}"
+
+
+def investigate(incident: dict, start: datetime, end: datetime) -> dict:
+    """Quick, NON-durable investigation (used by investigate.py): calls the LLM and tools directly."""
+    llm = LLM()
+
+    async def call_llm(messages, tools):
+        return asdict(llm.chat(messages, tools))
+
+    async def call_tool(name, args):
+        return run_tool(name, args, start, end)
+
+    def on_step(step, provider, name, args, result):
+        log.info("  step %d [%s] %s(%s) -> %d chars", step, provider, name, json.dumps(args)[:120], len(result))
+
+    t0 = time.time()
+    record = asyncio.run(run_investigation_loop(incident, start, end, call_llm, call_tool, on_step))
+    record["seconds"] = round(time.time() - t0, 1)
+    return record
+
+
 # ---------------------------------------------------------------- helpers used by receiver.py and investigate.py
-def window_for(incident: dict) -> tuple[datetime, datetime]:
-    """Look from 5 min before the first alert until now (or until 3 min after the incident opened, if resolved)."""
+def window_for(incident: dict, now: datetime | None = None) -> tuple[datetime, datetime]:
+    """Look from 5 min before the first alert until now (or until 3 min after the incident opened, if resolved).
+    A Temporal workflow passes `now=workflow.now()`, because workflows must not read the real clock."""
     first = min(datetime.fromisoformat(a["starts_at"].replace("Z", "+00:00")) for a in incident["alerts"].values())
     opened = datetime.fromisoformat(incident["opened_at"].replace("Z", "+00:00"))
-    end = datetime.now(timezone.utc) if incident["status"] == "open" else opened + timedelta(minutes=3)
+    now = now or datetime.now(timezone.utc)
+    end = now if incident["status"] == "open" else opened + timedelta(minutes=3)
     return first - timedelta(minutes=5), end
 
 
