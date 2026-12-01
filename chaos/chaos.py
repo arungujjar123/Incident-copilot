@@ -41,25 +41,42 @@ def compose(*args: str, env: dict | None = None, check: bool = True) -> subproce
     if DOCKER is None:
         sys.exit("Cannot find the 'docker' command from Python. Run 'docker --version' in this "
                  "terminal; if that fails, restart the terminal or reinstall Docker Desktop.")
-    return subprocess.run([DOCKER, "compose", *args], cwd=ROOT, env=env,
-                          check=check, capture_output=True, text=True)
+    result = subprocess.run([DOCKER, "compose", *args], cwd=ROOT, env=env,
+                            capture_output=True, text=True)
+    if check and result.returncode != 0:
+        # Show docker's own error message instead of a bare "exit status 1".
+        sys.exit(f"'docker compose {' '.join(args[:3])} ...' failed:\n{(result.stderr or result.stdout).strip()}")
+    return result
+
+
+def clean_env(**chaos_env: str) -> dict:
+    """Current environment without any CHAOS_* overrides, plus the ones given."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CHAOS_")}
+    env.update(chaos_env)
+    return env
 
 
 def redeploy(service: str, **chaos_env: str) -> None:
     """Recreate one service with (bad) config, like a real deployment would.
     With no chaos_env, it redeploys the normal config. `--no-deps` = don't touch other services.
     If nothing changed, docker compose leaves the container alone."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CHAOS_")}
-    env.update(chaos_env)
-    compose("up", "-d", "--no-deps", service, env=env)
+    compose("up", "-d", "--no-deps", service, env=clean_env(**chaos_env))
 
 
-def set_bank_latency(seconds: float) -> None:
-    """Call payments' chaos hook from INSIDE its container (its port is not public)."""
+def set_bank_latency(seconds: float, wait_s: int = 60) -> None:
+    """Call payments' chaos hook from INSIDE its container (its port is not public).
+    Retries for a while, because payments may still be starting up."""
     code = ("import json, urllib.request as u; u.urlopen(u.Request('http://localhost:8002/admin/chaos', "
             f"data=json.dumps(dict(extra_latency_s={seconds})).encode(), "
             "headers={'Content-Type': 'application/json'}))")
-    compose("exec", "-T", "payments", "python", "-c", code)
+    deadline = time.time() + wait_s
+    while True:
+        result = compose("exec", "-T", "payments", "python", "-c", code, check=False)
+        if result.returncode == 0:
+            return
+        if time.time() > deadline:
+            sys.exit(f"Could not reach payments' chaos hook:\n{(result.stderr or result.stdout).strip()}")
+        time.sleep(2)
 
 
 _lock_process: subprocess.Popen | None = None
@@ -173,10 +190,10 @@ FAULTS = {f.name: f for f in [
 def recover_all() -> None:
     """Undo every fault. Safe to run any time, even if nothing is broken."""
     compose("unpause", "redis", check=False)
-    compose("start", "postgres", "redis", "payments", check=False)
     stop_table_lock()
-    redeploy("orders")
-    redeploy("gateway")
+    # `up -d` (not `start`) so containers that were removed (e.g. after `docker compose down`)
+    # are created again, and orders/gateway get their normal config back (no CHAOS_* vars).
+    compose("up", "-d", env=clean_env())
     set_bank_latency(0)
 
 
