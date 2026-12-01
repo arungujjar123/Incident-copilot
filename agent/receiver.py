@@ -127,7 +127,15 @@ async def publish_postmortem(incident_id: str, by: str = "on-call"):
 @app.get("/incidents/{incident_id}/status")
 async def incident_status(incident_id: str):
     handle = (await get_temporal()).get_workflow_handle(incident_id)
-    return await handle.query("status")
+    try:
+        return await handle.query("status", rpc_timeout=timedelta(seconds=5))  # don't hang if no worker answers
+    except Exception as e:  # noqa: BLE001
+        # A query makes a worker REPLAY the workflow with the CURRENT code. That fails when no worker is
+        # running, or when the workflow code changed after this workflow ran (non-determinism).
+        # The Temporal server still knows the overall status without any replay.
+        desc = await handle.describe()
+        return {"workflow_status": desc.status.name if desc.status else "UNKNOWN",
+                "note": f"live query unavailable ({type(e).__name__}); showing the Temporal server's status"}
 
 
 @app.post("/incidents/{incident_id}/{decision}")
