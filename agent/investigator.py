@@ -72,9 +72,9 @@ SYSTEM ARCHITECTURE ("ShopLite" online shop):
   - Every service logs its configuration in a "... service started" log line when it starts.
 
 HOW TO INVESTIGATE:
-1. Start with service_overview. Then call search_knowledge ONCE with the main symptoms: our runbooks
-   list the likely causes, the checks that tell them apart, and the CORRECT configuration values;
-   past postmortems show what happened before. They are hints, not proof: verify with tools.
+1. Start with service_overview. Read the runbooks and past incidents included with the incident: they
+   list the likely causes, the checks that tell them apart, and the CORRECT configuration values.
+   They are hints, not proof: verify with tools. Use search_knowledge only for a different symptom.
 2. Form 2-3 hypotheses. Remember failures PROPAGATE UPSTREAM: the service that shows errors is often
    a victim. Follow the chain to the DEEPEST component that is actually broken.
 3. Gather evidence that DISTINGUISHES your hypotheses. Similar symptoms can have different causes:
@@ -120,9 +120,22 @@ async def run_investigation_loop(incident: dict, start: datetime, end: datetime,
 
     call_llm(messages, tools) -> dict (LLMReply fields)    call_tool(name, args) -> str
     """
+    # RETRIEVE FIRST (pipeline RAG): models do not always follow "search the knowledge base", so we
+    # always search once ourselves with the alert text and hand the results over with the incident.
+    # The search_knowledge tool stays available for follow-up searches (agentic RAG).
+    # Query = the CAUSE alerts (specific: "orders -> payments ConnectError") if there are any; the symptom
+    # alerts ("customers are getting errors") match almost every document and would drown the signal.
+    alerts = list(incident["alerts"].values())
+    specific = [a for a in alerts if a.get("kind") == "cause"] or alerts
+    kb_query = " ".join(dict.fromkeys(  # summaries + descriptions, duplicates removed, order kept
+        f"{a.get('summary') or ''} {a.get('description') or ''}" for a in specific))[:300]
+    knowledge = await call_tool("search_knowledge", {"query": kb_query, "limit": 3})
     messages = [{"role": "system", "content": SYSTEM_PROMPT.replace("{max_steps}", str(MAX_STEPS))},
-                {"role": "user", "content": _incident_prompt(incident, start, end)}]
+                {"role": "user", "content": _incident_prompt(incident, start, end)
+                 + "\n\nRELEVANT RUNBOOKS AND PAST INCIDENTS (retrieved automatically; hints, verify them):\n"
+                 + knowledge}]
     record = {"incident_id": incident["id"], "window": [start.isoformat(), end.isoformat()],
+              "knowledge_prefetch": {"query": kb_query, "result": knowledge},
               "steps": [], "diagnosis": None, "error": None}
 
     for step in range(1, MAX_STEPS + 1):

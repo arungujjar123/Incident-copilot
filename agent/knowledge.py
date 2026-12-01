@@ -53,6 +53,8 @@ def load_chunks() -> list[dict]:
             content = " ".join(line for line in body.splitlines() if not line.startswith("#"))
             if len(content) < 40:
                 continue  # skip chunks that are only a heading (no real content)
+            if heading.lower().startswith("timeline"):
+                continue  # timeline tables repeat alert text word for word: noise for search, useful only to humans
             slug = re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-")  # "Detection and signals" -> detection-and-signals
             chunks.append({"id": f"{source}#{slug}", "source": source, "title": title,
                            "kind": source.split("/")[0], "text": f"{title}\n{body}"})
