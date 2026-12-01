@@ -16,6 +16,7 @@ it starts a durable Temporal workflow (see workflows.py) and forwards events to 
 import json
 import logging
 import os
+import re
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -96,6 +97,7 @@ async def list_incidents():
             inc["remediation"] = result.get("remediation")
             inc["recovery"] = result.get("recovery")
             inc["postmortem"] = result.get("postmortem")
+            inc["triage"] = result.get("triage")
     return incidents
 
 
@@ -154,11 +156,41 @@ async def decide(incident_id: str, decision: str, by: str = "on-call"):
     return {"incident_id": incident_id, "decision": decision}
 
 
+def parse_time(value: str) -> datetime:
+    """Alertmanager times like 2026-12-01T17:52:28.727906545Z (Python accepts at most 6 decimals)."""
+    value = re.sub(r"(\.\d{6})\d+", r"\1", value).replace("Z", "+00:00")
+    return datetime.fromisoformat(value)
+
+
+async def workflow_closed_at(incident_id: str) -> datetime | None:
+    """When the incident's workflow finished (None while it is still running, or if unknown)."""
+    try:
+        return (await (await get_temporal()).get_workflow_handle(incident_id).describe()).close_time
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @app.post("/alerts")
 async def receive_alerts(request: Request):
     payload = await request.json()
     group_key = payload["groupKey"]
     new_incident_id = None
+
+    # An incident stays "open" here until Alertmanager says resolved (1-2 min later), but its workflow
+    # may already be DONE (e.g. triage skipped a short blip). Alerts that started AFTER the workflow
+    # finished are a NEW problem: close the old incident so a new one (and a new workflow) starts.
+    open_now = next((i for i in load().values() if i["group_key"] == group_key and i["status"] == "open"), None)
+    if open_now and AUTO_INVESTIGATE:
+        closed_at = await workflow_closed_at(open_now["id"])
+        if closed_at and any(a["status"] == "firing" and
+                             parse_time(a["startsAt"]) > closed_at
+                             for a in payload["alerts"]):
+            with _lock:
+                incidents = load()
+                incidents[open_now["id"]]["status"] = "closed_workflow_done"
+                save(incidents)
+            log.info("INCIDENT %s closed (its workflow already finished); new alerts start a new incident",
+                     open_now["id"])
 
     with _lock:
         incidents = load()

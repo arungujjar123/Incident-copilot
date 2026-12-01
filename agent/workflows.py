@@ -6,7 +6,8 @@ crashes: Temporal stores every event (activity started/finished, timer fired,
 signal received). If the worker dies, a new worker REPLAYS this history and the
 code continues exactly where it stopped. Finished LLM calls are not repeated.
 
-    wait 20 s ─► investigate (each LLM call + tool call = one activity) ─► save diagnosis
+    wait 20 s ─► triage: still broken? (if not: a short blip, skip the LLM) ─►
+        investigate (each LLM call + tool call = one activity) ─► save diagnosis
         ─► if a safe fix exists: WAIT for human approval (signal, up to 1 h)
         ─► watch until the shop is healthy again (durable timers)
         ─► write the postmortem draft (Step 8) ─► done
@@ -82,6 +83,24 @@ class IncidentWorkflow:
         incident = await workflow.execute_activity(load_incident, incident_id,
                                                    start_to_close_timeout=timedelta(seconds=10))
         start, end = window_for(incident, now=workflow.now())
+
+        # 0) TRIAGE. LLM quota is precious (free tiers have daily limits). Many incidents are short blips,
+        # e.g. a few errors while a service restarts. If the shop is already healthy again, skip the AI.
+        self.stage = "triage"
+        health = await workflow.execute_activity(check_health, start_to_close_timeout=timedelta(seconds=30))
+        if health["healthy"]:
+            self.stage = "skipped_transient"
+            self._mark("recovered")
+            result = {"incident_id": incident_id, "investigation": None, "remediation": None,
+                      "triage": {"investigated": False, "health": health,
+                                 "reason": "the shop was healthy again before the investigation started "
+                                           "(a short blip such as a restart); no LLM quota spent"},
+                      "recovery": {"recovered": True, "checks": 1,
+                                   "minutes_from_alert_to_recovered": round((workflow.now() - started).total_seconds() / 60, 1)},
+                      "timeline": self.timeline, "postmortem": None}
+            await self._save(incident_id, result)
+            workflow.logger.info("triage: %s was a short blip, not investigated", incident_id)
+            return result
         window = [start.isoformat(), end.isoformat()]
 
         # 1) INVESTIGATE. Same ReAct loop as Step 5, but every call is a durable activity.
@@ -102,7 +121,7 @@ class IncidentWorkflow:
         record["seconds"] = round((workflow.now() - started).total_seconds(), 1)
         self._mark("diagnosed")
         result = {"incident_id": incident_id, "investigation": record, "remediation": None, "recovery": None,
-                  "timeline": self.timeline, "postmortem": None}
+                  "triage": {"investigated": True, "health": health}, "timeline": self.timeline, "postmortem": None}
         await self._save(incident_id, result)
         workflow.logger.info("diagnosis for %s: %s", incident_id, record.get("diagnosis"))
 
