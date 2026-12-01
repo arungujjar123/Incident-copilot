@@ -34,8 +34,10 @@ RECOVERY_GIVE_UP_AFTER = timedelta(minutes=20)
 # Only SAFE, reversible actions are automated, and only after a human says yes.
 REMEDIATIONS = {"lock_contention": "End the database sessions that block other queries for > 30 s"}
 
-LLM_RETRY = RetryPolicy(initial_interval=timedelta(seconds=10), backoff_coefficient=2,
-                        maximum_attempts=3)   # on top of the provider fallback inside llm.py
+# On top of the provider fallback inside llm.py. When ALL providers are rate-limited, llm_step tells
+# Temporal exactly how long to wait (next_retry_delay), so 6 attempts can ride out several minutes of 429s.
+LLM_RETRY = RetryPolicy(initial_interval=timedelta(seconds=15), backoff_coefficient=2,
+                        maximum_interval=timedelta(minutes=2), maximum_attempts=6)
 TOOL_RETRY = RetryPolicy(maximum_attempts=2)
 
 

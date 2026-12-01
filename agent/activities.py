@@ -9,17 +9,19 @@ themselves; they only decide WHICH activity to run next.
 """
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import psycopg
 from temporalio import activity
+from temporalio.exceptions import ApplicationError
 
 from investigator import run_tool, save_record
-from llm import LLM
+from llm import LLM, AllProvidersFailed
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
@@ -40,7 +42,16 @@ def llm_step(messages: list[dict], tools: list[dict]) -> dict:
     if _llm is None:
         _llm = LLM()
     activity.logger.info("LLM call (%d messages)", len(messages))
-    return asdict(_llm.chat(messages, tools))
+    try:
+        return asdict(_llm.chat(messages, tools))
+    except AllProvidersFailed as e:
+        # Every provider is rate-limited or down. Tell Temporal WHEN to try again: right after the
+        # first provider's cooldown ends. Temporal then waits durably (even across restarts),
+        # instead of burning its retries while every provider is still cooling down.
+        wait_s = max(5.0, min(p.cooldown_until for p in _llm.providers) - time.time() + 1)
+        activity.logger.warning("all LLM providers unavailable, retrying in %.0f s", wait_s)
+        raise ApplicationError(str(e), type="AllProvidersFailed",
+                               next_retry_delay=timedelta(seconds=wait_s)) from e
 
 
 @activity.defn

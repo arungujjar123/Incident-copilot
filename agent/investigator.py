@@ -82,6 +82,9 @@ HOW TO INVESTIGATE:
      read its startup log line (search_logs with contains="started").
 4. Verify the suspected component itself (is it up? does check_dependency say it is healthy?).
 5. Call submit_diagnosis with concrete evidence. Be efficient: you have at most {max_steps} steps.
+6. STOP EARLY on false alarms: if service_overview shows every service healthy (up, ~0% errors) and the
+   alerts are already resolved, it was probably a short blip such as a restart or deploy. Do not keep
+   searching logs; submit after at most 2 more checks, with low confidence. Free-tier LLM quota is limited.
 """
 
 

@@ -4,6 +4,18 @@
 x-app-env: &app-env
   OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
 
+# Shared by incident-agent and incident-worker. Values come from the .env file (never commit .env!)
+x-agent-env: &agent-env
+  TEMPORAL_ADDRESS: temporal:7233
+  LLM_PROVIDERS: ${LLM_PROVIDERS:-gemini,groq}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  GEMINI_MODEL: ${GEMINI_MODEL:-}
+  GROQ_API_KEY: ${GROQ_API_KEY:-}
+  GROQ_MODEL: ${GROQ_MODEL:-}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-}
+
 services:
   # ---------------- The shop ----------------
   postgres:
@@ -116,21 +128,34 @@ services:
       - ./observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
     ports: ["9093:9093"]
 
-  incident-agent:  # receives incidents and investigates them with an LLM
+  incident-agent:  # receives alerts, starts a durable workflow per incident (the "ears")
     build: ./agent
     environment:
-      # Values come from the .env file next to this file (never commit .env!)
-      LLM_PROVIDERS: ${LLM_PROVIDERS:-gemini,groq}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-latest}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
-      GROQ_MODEL: ${GROQ_MODEL:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-}
-    extra_hosts: ["host.docker.internal:host-gateway"]   # lets the container reach Ollama on your laptop
-    depends_on: [prometheus, loki, jaeger, postgres]
+      <<: *agent-env
+    depends_on: [temporal]
     volumes:
       - ./agent/data:/data        # incidents.json survives restarts
     ports: ["8080:8080"]
     restart: unless-stopped
+
+  # ---------------- Durable execution (Step 6) ----------------
+  temporal:        # remembers every step of every workflow (the durable memory)
+    image: temporalio/temporal:1.9.1
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/home/temporal/temporal.db"]
+    volumes:
+      - temporal-data:/home/temporal   # workflows survive a restart of Temporal itself
+    ports: ["7233:7233", "8233:8233"]  # 7233 = API, 8233 = web UI
+
+  incident-worker: # runs the workflows and activities (the "muscle"); you can kill it any time
+    build: ./agent
+    command: ["python", "worker.py"]
+    environment:
+      <<: *agent-env
+    extra_hosts: ["host.docker.internal:host-gateway"]   # lets it reach Ollama on your laptop
+    depends_on: [temporal, prometheus, loki, jaeger, postgres]
+    volumes:
+      - ./agent/data:/data
+    restart: unless-stopped
+
+volumes:
+  temporal-data:
