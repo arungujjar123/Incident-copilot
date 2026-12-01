@@ -18,8 +18,9 @@ import argparse
 import json
 import logging
 import os
+import re
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from llm import LLM, AllProvidersFailed
@@ -45,9 +46,19 @@ POSTMORTEM_SCHEMA = {"type": "function", "function": {
 
 SYSTEM = """You write BLAMELESS incident postmortems for an SRE team (focus on systems and processes, never on
 blaming people). You get the FACTS of one incident as JSON. Use ONLY these facts: do not invent times,
-numbers, people or events. If something is unknown, say so. In particular, do NOT claim who fixed the
-incident or how (for example "the team redeployed") unless the facts say so: use the "how_recovered" fact.
+numbers, people or events. If something is unknown, say so. Rules:
+- RECOVERY: describe how the incident ended ONLY with the "how_recovered" fact, the same way in every
+  section. If it says the fix happened outside the agent, do NOT write "recovered automatically",
+  "self-healed" or "without manual intervention": the cause of recovery is unknown, say that.
+- IMPACT: use "durations_minutes.impact" and "impact_started_utc" for how long users were affected
+  (impact can start before the first alert; "detection_lag" is that gap).
+- ACTION ITEMS: the alerts in "alerts" ALREADY EXIST and fired. Never propose creating them again;
+  you may propose tuning them (e.g. faster detection) if the detection lag justifies it.
 Call submit_postmortem exactly once."""
+
+# One group line of a search_logs result: "- [orders] x120 15:11:56..15:12:49 ERROR payments service timed out"
+LOG_GROUP = re.compile(r"^- \[(?P<svc>[\w-]+)\] x(?P<n>\d+) (?P<first>\d\d:\d\d:\d\d)\.\.\S+ (?P<level>[A-Z]+) (?P<msg>.*)$")
+LOOKBACK = timedelta(minutes=15)  # log events further before the first alert belong to something else
 
 
 def _t(iso: str | None) -> datetime | None:
@@ -58,13 +69,49 @@ def _minutes(a: datetime | None, b: datetime | None) -> float | None:
     return round((b - a).total_seconds() / 60, 1) if a and b else None
 
 
+def log_events(inv: dict, anchor: datetime | None) -> list[tuple[str, str, bool]]:
+    """Facts from the RAW search_logs results the agent saw (not from the LLM's own words):
+    service restarts and the first ERROR of each kind. Returns (iso_time, event, is_error)."""
+    if anchor is None:
+        return []
+    found: dict[tuple, tuple[datetime, str, bool]] = {}
+    for step in inv.get("steps", []):
+        for call in step["tool_calls"]:
+            if call["tool"] != "search_logs" or not isinstance(call.get("result"), str):
+                continue
+            for line in call["result"].splitlines():
+                m = LOG_GROUP.match(line.strip())
+                if not m:
+                    continue
+                svc, msg, level = m["svc"], m["msg"].strip(), m["level"]
+                h, mi, s = map(int, m["first"].split(":"))
+                when = anchor.replace(hour=h, minute=mi, second=s, microsecond=0)
+                if when > anchor + timedelta(hours=1):  # log from before midnight
+                    when -= timedelta(days=1)
+                if not (anchor - LOOKBACK <= when <= anchor + timedelta(hours=1)):
+                    continue
+                if level in ("ERROR", "CRITICAL"):
+                    key, text, is_err = (svc, msg), f"First ERROR log in {svc}: \"{msg}\" (x{m['n']} in the search)", True
+                elif "started" in msg.lower():
+                    key, text, is_err = (svc, "started"), f"Log: {svc} service (re)started", False
+                else:
+                    continue
+                if key not in found or when < found[key][0]:
+                    found[key] = (when, text, is_err)
+    return [(w.isoformat(), text, err) for w, text, err in found.values()]
+
+
 def build_facts(incident: dict, result: dict) -> dict:
     """Collect everything we KNOW about the incident from our own records."""
-    alerts = sorted(incident["alerts"].values(), key=lambda a: a["starts_at"])
+    alerts = sorted(incident["alerts"].values(), key=lambda a: _t(a["starts_at"]))
     tl = result.get("timeline", {})
     inv = result.get("investigation") or {}
     first_alert = _t(alerts[0]["starts_at"]) if alerts else None
+    logs = log_events(inv, first_alert)
+    first_error = min((_t(t) for t, _, err in logs if err), default=None)
+    impact_start = min(x for x in (first_alert, first_error) if x) if (first_alert or first_error) else None
     events = [(a["starts_at"], f"Alert {a['name']} started: {a.get('description')}") for a in alerts]
+    events += [(t, e) for t, e, _ in logs]
     events += [(incident["opened_at"], "Incident opened; durable investigation workflow started")]
     for key, text in [("investigation_started", "AI investigation started"),
                       ("diagnosed", "AI diagnosis submitted"),
@@ -90,7 +137,10 @@ def build_facts(incident: dict, result: dict) -> dict:
         "alerts": [{"name": a["name"], "severity": a.get("severity"), "kind": a.get("kind"),
                     "started": a["starts_at"], "description": a.get("description")} for a in alerts],
         "timeline": [{"time_utc": t, "event": e} for t, e in events],
+        "impact_started_utc": impact_start.isoformat() if impact_start else None,
         "durations_minutes": {
+            "impact": _minutes(impact_start, _t(tl.get("recovered"))),
+            "detection_lag": _minutes(first_error, first_alert) if first_error and first_alert and first_error < first_alert else 0.0,
             "alert_to_diagnosis": _minutes(first_alert, _t(tl.get("diagnosed"))),
             "alert_to_recovery": _minutes(first_alert, _t(tl.get("recovered"))),
             "waiting_for_human_approval": _minutes(_t(tl.get("approval_requested")), _t(tl.get("decided"))),
@@ -143,6 +193,8 @@ def render(facts: dict, story: dict | None) -> str:
     lines += [f"| {e['time_utc'][11:19]} | {e['event']} |" for e in facts["timeline"]]
     inv = facts["investigation"]
     lines += ["", "## Detection and diagnosis",
+              f"- User impact: {dur['impact']} min (from the first error or alert to recovery); "
+              f"detection lag (first error log to first alert): {dur['detection_lag']} min.",
               f"- Alert to diagnosis: {dur['alert_to_diagnosis']} min; alert to recovery: {dur['alert_to_recovery']} min.",
               f"- AI investigation: {inv['llm_calls']} LLM calls, {inv['tokens']} tokens, providers: "
               f"{', '.join(inv['providers']) or '-'}.",
