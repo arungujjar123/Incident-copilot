@@ -56,9 +56,36 @@ numbers, people or events. If something is unknown, say so. Rules:
 - IMPACT: use "durations_minutes.impact" and "impact_started_utc" for how long users were affected
   (impact can start before the first alert; "detection_lag" is that gap), and "peak_impact" for how bad
   it was. Alert descriptions are only snapshots at the moment each alert fired.
-- ACTION ITEMS: the alerts in "alerts" ALREADY EXIST and fired. Never propose creating them again;
-  you may propose tuning them (e.g. faster detection) if the detection lag justifies it.
+- ACTION ITEMS: every rule in "existing_alert_rules" ALREADY EXISTS (and the ones in "alerts" fired).
+  Never propose creating them again and never claim they were missing: DependencyErrors already covers
+  EVERY service -> dependency pair. You may propose TUNING them if the detection lag justifies it.
 Call submit_postmortem exactly once."""
+
+# The alert rules that exist (observability/alert_rules.yml), with words that describe what each covers.
+# Used twice: given to the LLM as a fact, and to fact-check its action items afterwards.
+EXISTING_ALERT_RULES = {
+    "GatewayHighErrorRate": ("more than 5% of gateway requests fail (5xx)", ["gateway error", "5xx", "checkout error"]),
+    "GatewayHighLatency": ("gateway p95 latency above 1 s", ["latency", "slow"]),
+    "ServiceDown": ("a service cannot be scraped (up == 0) for 1 min", ["service down", "is down", "unreachable", "crash"]),
+    "DependencyErrors": ("errors from ANY service to ANY dependency (orders->payments, orders->postgres, "
+                         "payments->redis, gateway->orders), per pair", ["dependency", "error rate", "error-rate", "timeout"]),
+    "DBPoolExhausted": ("orders has no free database connection", ["pool", "connection"]),
+}
+
+
+def existing_alerts_covering(text: str) -> list[str]:
+    """Code fact-check: which existing alert rules a 'create an alert' / 'no alert existed' sentence duplicates."""
+    t = re.sub(r"[\u2010-\u2015]", "-", text.lower())  # unicode hyphens -> "-"
+    if "alert" not in t or not re.search(r"\b(add|create|introduce|new|set up|no alert|missing|lacked|without)\b", t):
+        return []
+    return [name for name, (_, words) in EXISTING_ALERT_RULES.items()
+            if name.lower() in t or any(w in t for w in words)]
+
+
+def _flag(text: str) -> str:
+    dupes = existing_alerts_covering(text)
+    return f"{text} **[⚠️ Review: already covered by the existing alert {', '.join(dupes)}]**" if dupes else text
+
 
 # One group line of a search_logs result: "- [orders] x120 15:11:56..15:12:49 ERROR payments service timed out"
 LOG_GROUP = re.compile(r"^- \[(?P<svc>[\w-]+)\] x(?P<n>\d+) (?P<first>\d\d:\d\d:\d\d)\.\.(?P<last>\d\d:\d\d:\d\d) "
@@ -166,6 +193,7 @@ def build_facts(incident: dict, result: dict) -> dict:
         "remediation": result.get("remediation"),
         "recovery": result.get("recovery"),
         "how_recovered": how,
+        "existing_alert_rules": {name: what for name, (what, _) in EXISTING_ALERT_RULES.items()},
     }
 
 
@@ -267,9 +295,9 @@ def render(facts: dict, story: dict | None) -> str:
               f"- Recovered: {rec.get('recovered')} after {rec.get('checks')} health checks.",
               f"- Suggested next step from the AI: {d.get('suggested_fix', '-')}",
               "", "## What went well"] + [f"- {x}" for x in s.get("what_went_well", ["-"])]
-    lines += ["", "## What went wrong"] + [f"- {x}" for x in s.get("what_went_wrong", ["-"])]
+    lines += ["", "## What went wrong"] + [f"- {_flag(x)}" for x in s.get("what_went_wrong", ["-"])]
     lines += ["", "## Action items", "| Priority | Action | Owner |", "|---|---|---|"]
-    lines += [f"| {a['priority']} | {a['action']} | {a['owner']} |" for a in s.get("action_items", [])]
+    lines += [f"| {a['priority']} | {_flag(a['action'])} | {a['owner']} |" for a in s.get("action_items", [])]
     return "\n".join(lines) + "\n"
 
 

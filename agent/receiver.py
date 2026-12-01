@@ -108,13 +108,19 @@ async def read_postmortem(incident_id: str):
 
 
 @app.post("/incidents/{incident_id}/postmortem/publish")
-async def publish_postmortem(incident_id: str, by: str = "on-call"):
+async def publish_postmortem(incident_id: str, by: str = "on-call", force: bool = False):
     """Only REVIEWED postmortems enter the knowledge base. If the agent learned from its own
     unchecked drafts, one wrong diagnosis could mislead every future investigation."""
     draft = DATA_DIR / "postmortems" / f"{incident_id}.md"
     if not draft.exists():
         raise HTTPException(404, "no postmortem draft for this incident")
     text = draft.read_text(encoding="utf-8")
+    flagged = [line for line in text.splitlines() if "⚠️ Review:" in line]
+    if flagged and not force:
+        # The code fact-check found claims that contradict our records. A human must fix them first.
+        raise HTTPException(409, {"error": "the draft still has review flags: edit the file, fix or delete "
+                                           "these lines, then publish again (or add ?force=true)",
+                                  "file": f"agent/data/postmortems/{incident_id}.md", "flagged_lines": flagged})
     lines = [f"> Status: PUBLISHED, reviewed by {by}." if line.startswith("> Status: DRAFT") else line
              for line in text.splitlines()]
     target = KNOWLEDGE_DIR / "postmortems" / f"{incident_id.removeprefix('inc-')[:8]}-{incident_id}.md"
