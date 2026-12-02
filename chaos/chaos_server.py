@@ -69,6 +69,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        if self.path in ("/", "/favicon.ico"):  # someone opened this server in a browser
+            return self._send(200, {"message": "This is the chaos controller, not the website. "
+                                               "Open the console at http://localhost:8080 instead."})
         if self.path.startswith("/status"):
             with _lock:
                 running = dict(_state["running"]) if _state["running"] else None
