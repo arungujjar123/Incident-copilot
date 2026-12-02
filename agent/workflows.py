@@ -53,6 +53,7 @@ class IncidentWorkflow:
         self.decided_by: str | None = None
         self.alerts_resolved = False          # set by the "alerts_resolved" signal
         self.timeline: dict[str, str] = {}    # when each stage happened (for the postmortem, Step 8)
+        self.live_steps: list[dict] = []      # the agent's steps so far, for the UI (Step 9)
 
     def _mark(self, event: str) -> None:
         self.timeline[event] = workflow.now().isoformat()  # workflow.now() is replay-safe
@@ -72,6 +73,15 @@ class IncidentWorkflow:
     @workflow.query
     def status(self) -> dict:
         return {"stage": self.stage, "step": self.step, "decision": self.decision}
+
+    @workflow.query
+    def progress(self) -> dict:
+        """Live view for the UI: what the agent has done so far (while the investigation runs)."""
+        return {"stage": self.stage, "step": self.step, "decision": self.decision, "steps": self.live_steps}
+
+    def _on_step(self, step: int, provider: str, tool: str, args: dict, result: str) -> None:
+        self.live_steps.append({"step": step, "provider": provider, "tool": tool, "args": args,
+                                "result": result[:1500]})
 
     # ---------------------------------------------------------------- the main flow
     @workflow.run
@@ -117,7 +127,7 @@ class IncidentWorkflow:
             return await workflow.execute_activity(tool_step, args=[name, args, window], retry_policy=TOOL_RETRY,
                                                    start_to_close_timeout=timedelta(seconds=60))
 
-        record = await run_investigation_loop(incident, start, end, call_llm, call_tool)
+        record = await run_investigation_loop(incident, start, end, call_llm, call_tool, self._on_step)
         record["seconds"] = round((workflow.now() - started).total_seconds(), 1)
         self._mark("diagnosed")
         result = {"incident_id": incident_id, "investigation": record, "remediation": None, "recovery": None,

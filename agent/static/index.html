@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Incident Copilot</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">◆</span>
+      <div>
+        <h1>Incident Copilot</h1>
+        <p>AI on-call engineer · live console</p>
+      </div>
+    </div>
+    <div class="top-right">
+      <span id="health-pill" class="pill pill-muted">Checking…</span>
+      <nav class="links" aria-label="Deep-dive tools">
+        <a href="http://localhost:3000" target="_blank" rel="noopener">Grafana</a>
+        <a href="http://localhost:16686" target="_blank" rel="noopener">Jaeger</a>
+        <a href="http://localhost:9090/alerts" target="_blank" rel="noopener">Prometheus</a>
+        <a href="http://localhost:8233" target="_blank" rel="noopener">Temporal</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <section class="card">
+        <h2>Shop health</h2>
+        <div id="health-table" class="health-table"></div>
+        <div id="spark" class="spark"></div>
+        <p id="pool" class="hint"></p>
+      </section>
+
+      <section class="card">
+        <h2>Chaos lab <span class="tag">demo</span></h2>
+        <div id="chaos"></div>
+      </section>
+
+      <section class="card">
+        <h2>Incidents</h2>
+        <ol id="incident-list" class="incident-list"></ol>
+      </section>
+    </aside>
+
+    <section class="content">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="incident" role="tab">Incident</button>
+        <button class="tab" data-tab="knowledge" role="tab">Knowledge base</button>
+        <button class="tab" data-tab="eval" role="tab">Evaluation</button>
+      </div>
+
+      <div id="tab-incident" class="tab-panel">
+        <div class="empty">No incident yet. Break something in the <b>Chaos lab</b> and watch the AI work.</div>
+      </div>
+
+      <div id="tab-knowledge" class="tab-panel hidden">
+        <section class="card">
+          <h2>Search the runbooks and past postmortems</h2>
+          <p class="hint">The same hybrid search the agent uses (BM25 keywords + embeddings, merged with Reciprocal Rank Fusion).</p>
+          <form id="kb-form" class="kb-form">
+            <input id="kb-q" type="text" placeholder="e.g. orders PoolTimeout but postgres is reachable" autocomplete="off">
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div id="kb-results"></div>
+        </section>
+      </div>
+
+      <div id="tab-eval" class="tab-panel hidden">
+        <div class="empty">Coming in Step 10: run every fault, score the AI against the answer key
+          (accuracy, time to diagnosis, tokens), with and without the knowledge base.</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -12,18 +12,23 @@ it starts a durable Temporal workflow (see workflows.py) and forwards events to 
     POST /incidents/{id}/reject      <- human rejects it
     GET  /incidents/{id}/postmortem          <- read the postmortem draft (Step 8)
     POST /incidents/{id}/postmortem/publish  <- human reviewed it: add it to the knowledge base
+    GET  /                           <- the Incident Copilot console (UI, Step 9)
+    GET  /api/...                    <- small JSON APIs used by the UI
 """
 import json
 import logging
 import os
 import re
 import threading
+import urllib.parse
+import urllib.request
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from temporalio.client import Client
 from temporalio.common import WorkflowIDReusePolicy
 
@@ -259,3 +264,113 @@ async def receive_alerts(request: Request):
     except Exception as e:  # noqa: BLE001  the incident is saved either way
         log.error("Temporal call failed for %s: %s", incident["id"], e)
     return {"incident_id": incident["id"], "status": incident["status"]}
+
+
+# ================================================================ UI (Step 9)
+# One page (agent/static/) that shows everything: shop health, incidents, the agent's live steps,
+# the diagnosis, the approve button, recovery and the postmortem. These APIs feed it.
+STATIC_DIR = Path(__file__).parent / "static"
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def ui():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+def _prom(path: str, params: dict) -> list:
+    url = f"{PROMETHEUS_URL}{path}?{urllib.parse.urlencode(params)}"
+    with urllib.request.urlopen(url, timeout=5) as resp:
+        return json.load(resp)["data"]["result"]
+
+
+def _value(query: str) -> float | None:
+    result = _prom("/api/v1/query", {"query": query})
+    v = float(result[0]["value"][1]) if result else None
+    return v if v is None or v == v else None  # drop NaN
+
+
+@app.get("/api/health")
+def api_health():
+    """Live shop health (a normal `def`: FastAPI runs it in a thread, so blocking calls are fine)."""
+    services = []
+    for svc in ("gateway", "orders", "payments"):
+        rps = _value(f'sum(rate(http_requests_total{{job="{svc}"}}[30s]))') or 0.0
+        err = _value(f'sum(rate(http_requests_total{{job="{svc}",status=~"5.."}}[30s]))') or 0.0
+        p95 = _value(f'histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{{job="{svc}"}}[1m])))')
+        services.append({"name": svc, "up": (_value(f'up{{job="{svc}"}}') or 0) >= 1, "rps": round(rps, 2),
+                         "error_pct": round(100 * err / rps, 1) if rps else 0.0,
+                         "p95_s": round(p95, 3) if p95 is not None else None})
+    gw = services[0]
+    return {"healthy": gw["up"] and gw["rps"] > 1 and gw["error_pct"] * gw["rps"] / 100 < 0.1,
+            "services": services,
+            "db_pool_free": _value("db_pool_available_connections"),
+            "db_pool_waiting": _value("db_pool_requests_waiting")}
+
+
+@app.get("/api/health/history")
+def api_health_history(minutes: int = 15):
+    """Gateway error % and request rate over the last minutes, for the small chart."""
+    end = datetime.now(timezone.utc).timestamp()
+    params = {"start": end - 60 * min(minutes, 60), "end": end, "step": 15}
+    errors = _prom("/api/v1/query_range", {**params, "query": 'sum(rate(http_requests_total{job="gateway",status=~"5.."}[1m]))'})
+    total = _prom("/api/v1/query_range", {**params, "query": 'sum(rate(http_requests_total{job="gateway"}[1m]))'})
+    err_by_t = {t: float(v) for t, v in (errors[0]["values"] if errors else [])}
+    points = [{"t": t, "rps": round(float(v), 2),
+               "error_pct": round(100 * err_by_t.get(t, 0.0) / float(v), 1) if float(v) else 0.0}
+              for t, v in (total[0]["values"] if total else [])]
+    return {"points": points}
+
+
+def _steps_from_record(record: dict | None) -> list[dict]:
+    """The agent's steps of a FINISHED investigation (from its saved record)."""
+    if not record:
+        return []
+    steps = []
+    if record.get("knowledge_prefetch"):
+        steps.append({"step": 0, "provider": "auto", "tool": "search_knowledge",
+                      "args": {"query": record["knowledge_prefetch"]["query"]},
+                      "result": record["knowledge_prefetch"]["result"][:1500]})
+    for s in record.get("steps", []):
+        for c in s["tool_calls"]:
+            steps.append({"step": s["step"], "provider": s["provider"], "tool": c["tool"],
+                          "args": c["args"], "result": str(c["result"])[:1500]})
+    return steps
+
+
+@app.get("/api/incidents/{incident_id}")
+async def api_incident(incident_id: str):
+    """Everything about one incident in one call: alerts, live stage and agent steps, results."""
+    incident = load().get(incident_id)
+    if incident is None:
+        raise HTTPException(404, "unknown incident")
+    result_file = DATA_DIR / "results" / f"{incident_id}.json"
+    result = json.loads(result_file.read_text()) if result_file.exists() else None
+    live, workflow_status = None, None
+    try:
+        handle = (await get_temporal()).get_workflow_handle(incident_id)
+        desc = await handle.describe()
+        workflow_status = desc.status.name if desc.status else None
+        if workflow_status == "RUNNING":  # ask the running workflow for its live progress
+            live = await handle.query("progress", rpc_timeout=timedelta(seconds=3))
+    except Exception:  # noqa: BLE001  no workflow, no worker, or Temporal down: show what we have
+        pass
+    if live:
+        stage = live["stage"]
+    elif workflow_status == "COMPLETED":
+        stage = "skipped_transient" if (result or {}).get("triage", {}).get("investigated") is False else "done"
+    else:
+        stage = (workflow_status or "unknown").lower()
+    return {"incident": incident, "result": result, "workflow_status": workflow_status, "stage": stage,
+            "llm_calls_started": live["step"] if live else None,
+            "steps": live["steps"] if live else _steps_from_record((result or {}).get("investigation")),
+            "postmortem_draft": (DATA_DIR / "postmortems" / f"{incident_id}.md").exists()}
+
+
+@app.get("/api/knowledge/search")
+def api_knowledge_search(q: str, limit: int = 5):
+    from knowledge import get_kb  # imported here: only the knowledge page needs it
+    results = get_kb().search(q, max(1, min(limit, 10)))
+    return {"query": q, "vector_search": get_kb().vectors is not None,
+            "results": [{k: r[k] for k in ("id", "kind", "title", "text", "score", "ranks")} for r in results]}

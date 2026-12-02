@@ -130,6 +130,8 @@ async def run_investigation_loop(incident: dict, start: datetime, end: datetime,
     kb_query = " ".join(dict.fromkeys(  # summaries + descriptions, duplicates removed, order kept
         f"{a.get('summary') or ''} {a.get('description') or ''}" for a in specific))[:300]
     knowledge = await call_tool("search_knowledge", {"query": kb_query, "limit": 3})
+    if on_step:
+        on_step(0, "auto", "search_knowledge", {"query": kb_query}, knowledge)
     messages = [{"role": "system", "content": SYSTEM_PROMPT.replace("{max_steps}", str(MAX_STEPS))},
                 {"role": "user", "content": _incident_prompt(incident, start, end)
                  + "\n\nRELEVANT RUNBOOKS AND PAST INCIDENTS (retrieved automatically; hints, verify them):\n"

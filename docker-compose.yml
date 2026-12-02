@@ -137,6 +137,7 @@ services:
     environment:
       <<: *agent-env
     depends_on: [temporal]
+    extra_hosts: ["host.docker.internal:host-gateway"]   # knowledge search can use Ollama embeddings too
     volumes:
       - ./agent/data:/data        # incidents.json survives restarts
       - ./knowledge:/knowledge    # Step 8: publishing a reviewed postmortem writes into knowledge/postmortems/

@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -224,40 +225,46 @@ def cmd_recover(_args) -> None:
     print("Healthy again." if took is not None else "WARNING: still unhealthy, check Grafana.")
 
 
-def cmd_run(args) -> None:
-    fault = FAULTS.get(args.fault)
-    if fault is None:
-        sys.exit(f"Unknown fault '{args.fault}'. Run: python chaos/chaos.py list")
+class ChaosError(Exception):
+    pass
 
+
+def execute(fault: Fault, duration: int, force: bool = False, no_recover: bool = False,
+            stop: threading.Event | None = None, say: Callable[[str], None] = print) -> dict:
+    """Break -> keep it broken -> heal -> write the answer key.
+    Shared by the command line (cmd_run) and by chaos_server.py (the UI's "Break" buttons).
+    `stop` lets the UI end a fault early ("Recover now")."""
     # 1) Only break a HEALTHY system, otherwise the answer key would be wrong.
     healthy, rps, errors = shop_health()
-    if not healthy and not args.force:
-        sys.exit(f"Shop is not healthy (requests/s={rps:.1f}, errors/s={errors:.2f}). "
-                 "Run 'python chaos/chaos.py recover' first, or use --force.")
+    if not healthy and not force:
+        raise ChaosError(f"Shop is not healthy (requests/s={rps:.1f}, errors/s={errors:.2f}). "
+                         "Recover first, or use --force.")
 
     # 2) Break it.
-    print(f"Injecting '{fault.name}': {fault.description}")
+    say(f"Injecting '{fault.name}': {fault.description}")
     injected_at = now_utc()
     fault.inject()
-    print(f"Injected at {iso(injected_at)} (UTC). Watch Grafana: http://localhost:3000")
+    say(f"Injected at {iso(injected_at)} (UTC). Watch Grafana: http://localhost:3000")
 
+    stop = stop or threading.Event()
     recovered_at, recovery_s = None, None
     try:
-        if args.no_recover:
-            print("--no-recover: leaving it broken. Heal later with: python chaos/chaos.py recover")
+        if no_recover:
+            say("--no-recover: leaving it broken. Heal later with: python chaos/chaos.py recover")
         else:
             # 3) Keep it broken for a while, so it shows up in metrics, logs and traces.
-            for left in range(args.duration, 0, -10):
-                print(f"  broken... {left}s left")
-                time.sleep(min(10, left))
+            deadline = time.time() + duration
+            while not stop.is_set() and (left := deadline - time.time()) > 0.5:
+                say(f"  broken... {round(left)}s left")
+                stop.wait(min(10, left))
     except KeyboardInterrupt:
-        print("\nCtrl+C: recovering now.")
+        say("\nCtrl+C: recovering now.")
     finally:
-        # 4) Heal it (also runs on Ctrl+C, so we never leave the shop broken by accident).
-        if not args.no_recover:
+        # 4) Heal it (also on Ctrl+C or "Recover now", so we never leave the shop broken by accident).
+        if not no_recover:
             fault.recover()
             recovered_at = now_utc()
-            print(f"Recovered at {iso(recovered_at)} (UTC).")
+            say(f"Recovered at {iso(recovered_at)} (UTC).")
             recovery_s = wait_until_healthy()
 
     # 5) Write the answer key.
@@ -274,7 +281,18 @@ def cmd_run(args) -> None:
     GROUND_TRUTH.parent.mkdir(parents=True, exist_ok=True)
     with GROUND_TRUTH.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
-    print(f"Ground truth saved: {record['incident_id']}")
+    say(f"Ground truth saved: {record['incident_id']}")
+    return record
+
+
+def cmd_run(args) -> None:
+    fault = FAULTS.get(args.fault)
+    if fault is None:
+        sys.exit(f"Unknown fault '{args.fault}'. Run: python chaos/chaos.py list")
+    try:
+        execute(fault, args.duration, force=args.force, no_recover=args.no_recover)
+    except ChaosError as e:
+        sys.exit(str(e))
 
 
 def main() -> None:
