@@ -39,7 +39,17 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DATA_FILE = DATA_DIR / "incidents.json"
 KNOWLEDGE_DIR = Path(os.getenv("KNOWLEDGE_DIR", "/knowledge"))
 TEMPORAL_ADDRESS = os.getenv("TEMPORAL_ADDRESS", "temporal:7233")
-AUTO_INVESTIGATE = os.getenv("AUTO_INVESTIGATE", "true") == "true"
+AUTO_INVESTIGATE = os.getenv("AUTO_INVESTIGATE", "true") == "true"   # default; can be paused at runtime
+SETTINGS_FILE = DATA_DIR / "settings.json"
+
+
+def auto_investigate() -> bool:
+    """Start a workflow for each new incident? The evaluation (Step 10) pauses this while it runs,
+    so the same incident is not investigated twice (free-tier LLM quota is limited)."""
+    try:
+        return json.loads(SETTINGS_FILE.read_text()).get("auto_investigate", AUTO_INVESTIGATE)
+    except (OSError, ValueError):
+        return AUTO_INVESTIGATE
 STALE_AFTER = timedelta(minutes=30)  # an "open" incident with no news for 30 min is closed as stale
 _lock = threading.Lock()             # two webhook calls must not write the file at the same time
 temporal: Client | None = None
@@ -185,7 +195,7 @@ async def receive_alerts(request: Request):
     # may already be DONE (e.g. triage skipped a short blip). Alerts that started AFTER the workflow
     # finished are a NEW problem: close the old incident so a new one (and a new workflow) starts.
     open_now = next((i for i in load().values() if i["group_key"] == group_key and i["status"] == "open"), None)
-    if open_now and AUTO_INVESTIGATE:
+    if open_now and auto_investigate():
         closed_at = await workflow_closed_at(open_now["id"])
         if closed_at and any(a["status"] == "firing" and
                              parse_time(a["startsAt"]) > closed_at
@@ -214,6 +224,8 @@ async def receive_alerts(request: Request):
             incident_id = "inc-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
             incident = {"id": incident_id, "group_key": group_key, "status": "open",
                         "opened_at": now(), "resolved_at": None, "alerts": {}}
+            if not auto_investigate():
+                incident["investigation_mode"] = "evaluation"  # paused: eval/run_eval.py investigates it
             incidents[incident_id] = incident
             new_incident_id = incident_id
             log.info("NEW INCIDENT %s", incident_id)
@@ -252,7 +264,7 @@ async def receive_alerts(request: Request):
     # Talk to Temporal OUTSIDE the file lock (network calls can be slow).
     try:
         client = await get_temporal()
-        if new_incident_id and AUTO_INVESTIGATE:
+        if new_incident_id and auto_investigate():
             # Workflow ID = incident ID. Temporal refuses a second workflow with the same ID,
             # so a duplicate webhook can never start a second investigation (deduplication).
             await client.start_workflow("IncidentWorkflow", new_incident_id, id=new_incident_id,
@@ -374,3 +386,63 @@ def api_knowledge_search(q: str, limit: int = 5):
     results = get_kb().search(q, max(1, min(limit, 10)))
     return {"query": q, "vector_search": get_kb().vectors is not None,
             "results": [{k: r[k] for k in ("id", "kind", "title", "text", "score", "ranks")} for r in results]}
+
+
+# ================================================================ evaluation (Step 10)
+# eval/run_eval.py (on your laptop) breaks the shop, then calls these APIs to investigate the incident
+# twice (with and without the knowledge base) and to pause the normal workflow while it measures.
+EVAL_DIR = DATA_DIR / "eval"
+
+
+@app.get("/api/time")
+async def api_time():
+    """This container's clock. The evaluation compares it with your laptop's clock (they can differ)."""
+    return {"now": datetime.now(timezone.utc).isoformat()}
+
+
+@app.post("/api/settings")
+async def api_settings(request: Request):
+    body = await request.json()
+    current = json.loads(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {}
+    if "auto_investigate" in body:
+        current["auto_investigate"] = bool(body["auto_investigate"])
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(current))
+    log.info("settings changed: %s", current)
+    return current
+
+
+@app.post("/api/incidents/{incident_id}/close")
+async def api_close_incident(incident_id: str):
+    """Close an incident by hand (the evaluation uses it so a leftover incident cannot swallow new alerts)."""
+    with _lock:
+        incidents = load()
+        if incident_id not in incidents:
+            raise HTTPException(404, "unknown incident")
+        incidents[incident_id]["status"] = "closed_manually"
+        save(incidents)
+    return {"incident_id": incident_id, "status": "closed_manually"}
+
+
+@app.post("/api/eval/investigate")
+def api_eval_investigate(incident_id: str, use_knowledge: bool = True):
+    """Run ONE non-durable investigation of a live incident (a normal `def`: runs in a worker thread)."""
+    from investigator import investigate, save_record, window_for
+    incident = load().get(incident_id)
+    if incident is None:
+        raise HTTPException(404, "unknown incident")
+    start, end = window_for(incident)
+    record = investigate(incident, start, end, use_knowledge=use_knowledge)
+    path = save_record(record)
+    return {"incident_id": incident_id, "use_knowledge": use_knowledge, "diagnosis": record.get("diagnosis"),
+            "error": record.get("error"), "llm_calls": record.get("llm_calls"),
+            "tokens": record.get("tokens_total"), "seconds": record.get("seconds"),
+            "providers": sorted({s["provider"] for s in record.get("steps", [])}), "trace_file": str(path)}
+
+
+@app.get("/api/eval/latest")
+async def api_eval_latest():
+    files = sorted(EVAL_DIR.glob("*-summary.json")) if EVAL_DIR.exists() else []
+    if not files:
+        raise HTTPException(404, "no evaluation yet: run python eval/run_eval.py")
+    return json.loads(files[-1].read_text())

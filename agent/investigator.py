@@ -92,6 +92,9 @@ HOW TO INVESTIGATE:
 """
 
 
+_KNOWLEDGE_STEP = '1. Start with service_overview. Read the runbooks and past incidents included with the incident: they\n   list the likely causes, the checks that tell them apart, and the CORRECT configuration values.\n   They are hints, not proof: verify with tools. Use search_knowledge only for a different symptom.\n'  # prompt step 1, replaced in the no-knowledge ablation
+
+
 def _compact(messages: list[dict]) -> None:
     """Context management: keep only the last few tool results in full; shorten older ones."""
     tool_msgs = [m for m in messages if m["role"] == "tool"]
@@ -111,7 +114,7 @@ def _incident_prompt(incident: dict, start: datetime, end: datetime) -> str:
 
 
 async def run_investigation_loop(incident: dict, start: datetime, end: datetime,
-                                 call_llm, call_tool, on_step=None) -> dict:
+                                 call_llm, call_tool, on_step=None, use_knowledge: bool = True) -> dict:
     """The ReAct loop, written ONCE and used in two ways:
       - investigate() below calls the LLM and tools directly (quick manual runs).
       - the Temporal workflow (Step 6) passes functions that run each LLM call and each tool
@@ -129,20 +132,29 @@ async def run_investigation_loop(incident: dict, start: datetime, end: datetime,
     specific = [a for a in alerts if a.get("kind") == "cause"] or alerts
     kb_query = " ".join(dict.fromkeys(  # summaries + descriptions, duplicates removed, order kept
         f"{a.get('summary') or ''} {a.get('description') or ''}" for a in specific))[:300]
-    knowledge = await call_tool("search_knowledge", {"query": kb_query, "limit": 3})
-    if on_step:
-        on_step(0, "auto", "search_knowledge", {"query": kb_query}, knowledge)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT.replace("{max_steps}", str(MAX_STEPS))},
-                {"role": "user", "content": _incident_prompt(incident, start, end)
-                 + "\n\nRELEVANT RUNBOOKS AND PAST INCIDENTS (retrieved automatically; hints, verify them):\n"
-                 + knowledge}]
+    system = SYSTEM_PROMPT.replace("{max_steps}", str(MAX_STEPS))
+    user = _incident_prompt(incident, start, end)
+    tool_schemas = TOOL_SCHEMAS
+    knowledge = None
+    if use_knowledge:
+        knowledge = await call_tool("search_knowledge", {"query": kb_query, "limit": 3})
+        if on_step:
+            on_step(0, "auto", "search_knowledge", {"query": kb_query}, knowledge)
+        user += ("\n\nRELEVANT RUNBOOKS AND PAST INCIDENTS (retrieved automatically; hints, verify them):\n"
+                 + knowledge)
+    else:
+        # Ablation (Step 10): the SAME agent without its memory. No runbooks in the prompt, no search tool.
+        system = system.replace(_KNOWLEDGE_STEP, "1. Start with service_overview.")
+        tool_schemas = [t for t in TOOL_SCHEMAS if t["function"]["name"] != "search_knowledge"]
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     record = {"incident_id": incident["id"], "window": [start.isoformat(), end.isoformat()],
-              "knowledge_prefetch": {"query": kb_query, "result": knowledge},
+              "use_knowledge": use_knowledge,
+              "knowledge_prefetch": {"query": kb_query, "result": knowledge} if use_knowledge else None,
               "steps": [], "diagnosis": None, "error": None}
 
     for step in range(1, MAX_STEPS + 1):
         last_step = step == MAX_STEPS
-        tools = [SUBMIT_SCHEMA] if last_step else TOOL_SCHEMAS + [SUBMIT_SCHEMA]
+        tools = [SUBMIT_SCHEMA] if last_step else tool_schemas + [SUBMIT_SCHEMA]
         if last_step:
             messages.append({"role": "user", "content": "Step limit reached. Call submit_diagnosis NOW "
                                                         "with your best answer (lower confidence if unsure)."})
@@ -205,8 +217,9 @@ def run_tool(name: str, args: dict, start: datetime, end: datetime) -> str:
         return f"ERROR running {name}: {type(e).__name__}: {e}"
 
 
-def investigate(incident: dict, start: datetime, end: datetime) -> dict:
-    """Quick, NON-durable investigation (used by investigate.py): calls the LLM and tools directly."""
+def investigate(incident: dict, start: datetime, end: datetime, use_knowledge: bool = True) -> dict:
+    """Quick, NON-durable investigation (used by investigate.py and the evaluation): calls the LLM and
+    tools directly. use_knowledge=False runs the agent WITHOUT runbooks (for the ablation in Step 10)."""
     llm = LLM()
 
     async def call_llm(messages, tools):
@@ -219,7 +232,8 @@ def investigate(incident: dict, start: datetime, end: datetime) -> dict:
         log.info("  step %d [%s] %s(%s) -> %d chars", step, provider, name, json.dumps(args)[:120], len(result))
 
     t0 = time.time()
-    record = asyncio.run(run_investigation_loop(incident, start, end, call_llm, call_tool, on_step))
+    record = asyncio.run(run_investigation_loop(incident, start, end, call_llm, call_tool, on_step,
+                                                use_knowledge=use_knowledge))
     record["seconds"] = round(time.time() - t0, 1)
     return record
 

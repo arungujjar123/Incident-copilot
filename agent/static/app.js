@@ -129,6 +129,7 @@ $("#chaos").addEventListener("click", async (e) => {
 
 // ------------------------------------------------------------------ incident list
 function badge(inc) {
+  if (inc.investigation_mode === "evaluation") return ["pill-muted", "Evaluation run"];
   if (inc.triage && inc.triage.investigated === false) return ["pill-muted", "Blip · skipped"];
   if (inc.remediation && !inc.remediation.decision) return ["pill-warn", "Needs approval"];
   if (inc.recovery?.recovered) return ["pill-ok", inc.postmortem ? "Resolved · report" : "Resolved"];
@@ -365,6 +366,38 @@ $("#kb-form").addEventListener("submit", async (e) => {
   }
 });
 
+// ------------------------------------------------------------------ evaluation tab (Step 10)
+async function refreshEval() {
+  const el = $("#eval");
+  let s;
+  try { s = await api("/api/eval/latest"); } catch {
+    draw(el, `<div class="empty">No evaluation yet. With the stack running, from the project folder:
+      <code>python eval/run_eval.py</code><br><span class="hint">It breaks each fault, lets the AI investigate it
+      with and without the knowledge base, and scores the answers against the answer key.</span></div>`);
+    return;
+  }
+  const c = s.conditions, kb = c.with_kb, no = c.without_kb;
+  const stat = (v, l) => `<div class="stat"><div class="v">${v}</div><div class="l">${l}</div></div>`;
+  const pct = (x) => (x ? `${x.accuracy_pct}% <small>(${x.correct}/${x.runs})</small>` : "-");
+  const cell = (x) => {
+    if (!x) return "-";
+    const d = x.diagnosis;
+    return d ? `${x.correct ? "✅" : "❌"} ${esc(d.root_cause_service)} / ${esc(d.root_cause_category)}
+      <div class="hint">${x.llm_calls} calls · ${x.tokens} tokens · ${x.seconds} s</div>` : `❌ no answer<div class="hint">${esc(x.error)}</div>`;
+  };
+  draw(el, `<div class="stats">
+      ${stat(pct(kb), "Correct root cause, <b>with</b> knowledge base")}
+      ${stat(pct(no), "Correct root cause, <b>without</b> it (ablation)")}
+      ${stat(`${s.detected}/${s.faults}`, `faults detected by alerts, avg ${s.avg_time_to_detect_s ?? "-"} s`)}
+      ${stat(kb ? kb.avg_tokens : "-", `avg tokens per investigation (with KB)${no ? `; ${no.avg_tokens} without` : ""}`)}
+    </div>
+    <section class="card"><h2>Per fault · run ${esc(s.run_id)}</h2><div class="table-wrap"><table class="grid">
+      <tr><th>Fault</th><th>Expected (answer key)</th><th>Detected</th><th>With knowledge base</th><th>Without</th></tr>
+      ${s.rows.map((r) => `<tr><td>${FAULT_LABELS[r.fault] || r.fault}</td><td>${esc(r.expected_service)} / ${esc(r.expected_category)}</td>
+        <td>${r.detected ? `${r.time_to_detect_s} s` : "missed"}</td><td>${cell(r.with_kb)}</td><td>${cell(r.without_kb)}</td></tr>`).join("")}
+    </table></div><p class="hint">Generated ${fmtTime(s.generated_at)}. Report file: eval/results/${esc(s.run_id)}.md</p></section>`);
+}
+
 // ------------------------------------------------------------------ tabs + polling
 function showTab(name) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
@@ -378,3 +411,4 @@ every(15000, refreshHistory);
 every(2000, refreshChaos);
 every(3000, refreshIncidents);
 every(2000, refreshIncident);
+every(15000, refreshEval);
