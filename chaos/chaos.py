@@ -31,18 +31,36 @@ ROOT = Path(__file__).resolve().parent.parent          # project root (where doc
 GROUND_TRUTH = ROOT / "chaos" / "ground_truth" / "incidents.jsonl"
 PROMETHEUS = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
 
-# Full path of the docker program. On Windows "docker" may be docker.exe OR a docker.cmd/.bat
-# wrapper, and subprocess only finds .exe files by bare name. shutil.which() finds both.
-DOCKER = shutil.which("docker")
+def _find_docker() -> str | None:
+    """Full path of the docker program. On Windows "docker" may be docker.exe OR a docker.cmd/.bat
+    wrapper, and subprocess only finds .exe files by bare name. shutil.which() finds both.
+    If docker is not on PATH (e.g. a per-user Docker Desktop install in a terminal opened
+    before the install), fall back to Docker Desktop's usual install folders."""
+    found = shutil.which("docker")
+    if found:
+        return found
+    candidates = [
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "DockerDesktop" / "resources" / "bin" / "docker.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker" / "Docker" / "resources" / "bin" / "docker.exe",
+    ]
+    return next((str(p) for p in candidates if p.is_file()), None)
+
+
+DOCKER = _find_docker()
+
+
+def docker_path() -> str:
+    """DOCKER, or a clear error if docker cannot be found."""
+    if DOCKER is None:
+        sys.exit("Cannot find the 'docker' command from Python. Run 'docker --version' in this "
+                 "terminal; if that fails, restart the terminal or reinstall Docker Desktop.")
+    return DOCKER
 
 
 # ---------------------------------------------------------------- helpers
 def compose(*args: str, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
     """Run `docker compose <args>` from the project root."""
-    if DOCKER is None:
-        sys.exit("Cannot find the 'docker' command from Python. Run 'docker --version' in this "
-                 "terminal; if that fails, restart the terminal or reinstall Docker Desktop.")
-    result = subprocess.run([DOCKER, "compose", *args], cwd=ROOT, env=env,
+    result = subprocess.run([docker_path(), "compose", *args], cwd=ROOT, env=env,
                             capture_output=True, text=True)
     if check and result.returncode != 0:
         # Show docker's own error message instead of a bare "exit status 1".
@@ -88,7 +106,7 @@ def start_table_lock() -> None:
     We name it 'nightly_report_job' so it looks like a real batch job in pg_stat_activity."""
     global _lock_process
     _lock_process = subprocess.Popen(
-        [DOCKER, "compose", "exec", "-T", "-e", "PGAPPNAME=nightly_report_job", "postgres",
+        [docker_path(), "compose", "exec", "-T", "-e", "PGAPPNAME=nightly_report_job", "postgres",
          "psql", "-U", "shop", "-d", "shop", "-c",
          "BEGIN; LOCK TABLE orders IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3600);"],
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
