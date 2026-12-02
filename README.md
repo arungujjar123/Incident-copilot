@@ -66,6 +66,7 @@ flowchart TB
 ```
 
 More detail and the reasoning behind each decision: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+A step-by-step walkthrough of the whole project in Hinglish: [docs/PROJECT_HINGLISH.md](docs/PROJECT_HINGLISH.md).
 
 ## What makes it more than a chatbot
 
